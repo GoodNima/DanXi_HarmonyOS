@@ -1,8 +1,8 @@
 # 鸿蒙 Alpha 侧载安装与升级
 
-从 [DanXi_HarmonyOS Releases](https://github.com/GoodNima/DanXi_HarmonyOS/releases) 下载 HAP 后，可用 **小白调试助手**或 **HoKit** 完成调试签名及侧载，无需为了安装应用而先编译整个工程。开发者也可使用 DevEco Studio。
+从 [0.2.0.0 发布页](https://github.com/GoodNima/DanXi_HarmonyOS/releases/tag/v0.2.0.0-alpha) 下载 HAP 后，可用 **小白调试助手**或 **HoKit** 完成调试签名及侧载，无需为了安装应用而先编译整个工程。开发者也可使用 DevEco Studio。
 
-当前下载包为 `DanTa-HarmonyOS-0.1.43.6-Alpha-build187-unsigned.hap`，版本 **0.1.43.6 Alpha**，升级编号 `1000186`，构建号 `187`，应用标识 `com.danxi.ohmo`。它是 **未签名开发包**（`debug=true`），先完成适用于自己设备的签名，再安装签名后的文件；直接打开或直接侧载 unsigned 文件不会完成签名。
+当前下载包为 `DanTa-HarmonyOS-0.2.0.0-Alpha-build202-unsigned.hap`，版本 **0.2.0.0 Alpha**，升级编号 `1000201`，构建号 `202`，应用标识 `com.danxi.ohmo`。它是 **未签名开发包**（`debug=true`），先完成适用于自己设备的签名，再安装签名后的文件；直接打开或直接侧载 unsigned 文件不会完成签名。
 
 应用现名为“旦挞”，应用标识仍为 `com.danxi.ohmo`。从旧版升级时继续使用原有兼容签名；名称更改本身无需卸载。
 
@@ -13,13 +13,13 @@
 3. 可选：在电脑校验未签名原始下载文件。SHA-256 是文件摘要，相同下载原件应得到相同结果；它不代替签名，也不能单独证明应用安全。Windows 可使用下面的命令。签名后文件会改变，不应再拿签名产物与原 unsigned 哈希比较。
 
 ```bat
-certutil -hashfile DanTa-HarmonyOS-0.1.43.6-Alpha-build187-unsigned.hap SHA256
+certutil -hashfile DanTa-HarmonyOS-0.2.0.0-Alpha-build202-unsigned.hap SHA256
 ```
 
-原文件大小 **10708731 字节**，SHA-256：
+原文件大小 **11303402 字节**，SHA-256：
 
 ```text
-43b966142d818529d8838a35968f1e09dd683350e4de5f2b9275115db3fec323
+1095ea5b3e5bb4a5fa886edad9d310eee5fc3848f976e05b98d9fa9c6532ea41
 ```
 
 ## 准备调试连接和签名

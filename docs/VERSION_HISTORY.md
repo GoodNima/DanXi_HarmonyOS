@@ -1,11 +1,12 @@
 # DanXi HarmonyOS 版本政策与发布历史
 
-当前公开应用为 **0.1.43.6 Alpha**，`versionCode=1000186`，`buildVersion=187`。本页记录公开应用发布与后续版本规则；个人开发交付流水不属于公开发布历史。
+当前公开应用为 **0.2.0.0 Alpha**，`versionCode=1000201`，`buildVersion=202`。本页记录公开应用发布与后续版本规则；个人开发交付流水不属于公开发布历史。
 
 ## 已公开发布
 
 | 发布日期 | 版本 | 升级编号 | 构建号 | tag 与说明 |
 | --- | --- | --- | --- | --- |
+| 2026-12-07 | 0.2.0.0 Alpha | 1000201 | 202 | [v0.2.0.0-alpha](https://github.com/GoodNima/DanXi_HarmonyOS/releases/tag/v0.2.0.0-alpha)：建立 0.2 Alpha 主线，完善学期、会话、校园缓存、茶楼与课评 |
 | 2026-10-30 | 0.1.43.6 Alpha | 1000186 | 187 | [v0.1.43.6-alpha](https://github.com/GoodNima/DanXi_HarmonyOS/releases/tag/v0.1.43.6-alpha)：安全会话恢复、原生验证页、茶楼与图片、课评缓存和后台摘要解析 |
 | 2026-10-19 | 0.1.35.3 Alpha | 1000154 | 155 | [v0.1.35.3-alpha](https://github.com/GoodNima/DanXi_HarmonyOS/releases/tag/v0.1.35.3-alpha)：旦挞命名、桌面卡片及校园/茶楼交互与排版更新 |
 | 2026-10-14 | 0.1.33.30 Alpha | 1000124 | 125 | [v0.1.33.30-alpha](https://github.com/GoodNima/DanXi_HarmonyOS/releases/tag/v0.1.33.30-alpha)：首次公开鸿蒙源码与既有未签名 HAP，应用构建于 2026-10-13 |
@@ -21,12 +22,12 @@
 应用采用 `A.B.C.D` 四段数字：主版本、次版本、特性版本、修订版本。华为 [四段式建议](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides-V3/package-structure-0000001333321033-V3) 来自 FA 配置文档；当前工程使用 Stage 模型，其实际字段以 SDK 26 校验与构建结果为准。以下递增分类是本项目约定，不是华为规定的发布次数算法。
 
 - **A** 仅经项目所有者明确确认升级。首个正式版按 `1.0.0.0` 执行，同样需明确确认。
-- **B** 表示明确建立的应用开发或发布主线，不按更新次数自动递增。当前为初始 `0.1` Alpha 主线；建立新主线时清零 C 与 D。
+- **B** 表示明确建立的应用开发或发布主线，不按更新次数自动递增。当前为 `0.2` Alpha 主线，早期公开发布归于 `0.1` Alpha。建立新主线时清零 C 与 D。
 - **C** 在完整功能、完整流程或明显多模块更新时递增，并清零 D。
 - **D** 在局部修复、外观微调或随新包交付的发布元数据维护时递增。
 - 问答、只读检查、同轮续接、QA 包、重复构建及没有新包的仓库文档整理不重复计次；没有连续若干次小修自动提升版本段的规则。
 
-当前下一次小修为 **0.1.43.7 Alpha**，下一次特性更新为 **0.1.44.0 Alpha**；明确建立下一条次版本主线时为 **0.2.0.0**。
+当前下一次小修为 **0.2.0.1 Alpha**，下一次特性更新为 **0.2.1.0 Alpha**。
 
 `AppScope/app.json5.versionName` 与 `Constant.APP_VERSION` 保持四段数字。应用和诊断使用 `APP_DISPLAY_VERSION` 显示数字版本加 `Alpha`，不增加 Alpha 序号，不因此修改 SDK releaseType。
 
