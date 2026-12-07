@@ -9,19 +9,20 @@ import { GraduateRepository } from './GraduateRepository'
 import { CardRepository } from './CardRepository'
 import { BaseRepository } from './BaseRepository'
 import { HttpError, HttpUtil, CampusSsoReadOptions } from '../util/HttpUtil'
-import { DormHistoryQuery } from '../model/DormHistoryDiagnostics'
 import { DormRequestPolicy } from '../model/DormRequestPolicy'
 import { Person, PersonInfo } from '../model/Person'
 import { ErrorDiagnostics } from '../model/ErrorDiagnostics'
 import { FduLogin, FduLoginError, FduLoginFailure, FduSession } from './FduLogin'
-import { CampusService } from '../common/CampusService'
+import { CampusService, CampusSessionPolicy } from '../common/CampusService'
+import { ForumRoute } from '../common/ForumRoute'
 import { FduWebAuth, FduAuthCancelledError } from '../common/FduWebAuth'
 import { FduAuthPolicy, FduAuthChallenge } from '../model/FduAuth'
 import { CampusCookies } from '../common/CampusCookies'
+import { CampusServiceSnapshot, SavedCampusSession } from '../common/CampusSessionStore'
 import { CampusCredentialStore } from '../common/CampusCredentialStore'
 import {
   Course, CourseGrade, ExamSchedule, GpaListItem, ElectricityInfo,
-  EmptyClassroom, BusSchedule, Announcement, TimeTableEntry, SemesterInfo
+  EmptyClassroom, BusSchedule, Announcement, SemesterInfo
 } from '../model/Academic'
 import { ZlappRepository, ZlappDataFormatError } from './ZlappRepository'
 import { JwglRepository } from './JwglRepository'
@@ -29,7 +30,6 @@ import { ClassroomRepository } from './ClassroomRepository'
 import { DataCenterRepository } from './DataCenterRepository'
 import { PreferencesUtil } from '../util/PreferencesUtil'
 
-interface SavedCampusSession { service: string; cookies: string }
 export class AaoNoticePage {
   rows: Announcement[] = []
   hasMore: boolean = false
@@ -38,6 +38,28 @@ interface SavedCampusSessions { owner: string; sessions: SavedCampusSession[] }
 class RejectedCampusSession {
   cookies: string
   constructor(cookies: string) { this.cookies = cookies }
+}
+
+/** Callers have independent waits, while the shared work can use the latest
+ * active deadline. Permission to submit saved credentials expires separately. */
+class SilentServiceFlight {
+  task: Promise<string> = Promise.resolve('')
+  deadline?: number
+  credentialDeadline: number | undefined = 0
+
+  constructor(deadline: number | undefined, recoverCredentials: boolean) {
+    this.deadline = deadline
+    if (recoverCredentials) this.credentialDeadline = deadline
+  }
+
+  join(deadline: number | undefined, recoverCredentials: boolean): void {
+    if (this.deadline !== undefined) {
+      this.deadline = deadline === undefined ? undefined : Math.max(this.deadline, deadline)
+    }
+    if (recoverCredentials && this.credentialDeadline !== undefined) {
+      this.credentialDeadline = deadline === undefined ? undefined : Math.max(this.credentialDeadline, deadline)
+    }
+  }
 }
 
 export interface LoginResult {
@@ -71,7 +93,7 @@ export class FduRepository extends BaseRepository {
   private authQueue: Promise<void> = Promise.resolve()
   private authFlights: Map<string, Promise<string>> = new Map<string, Promise<string>>()
   private rejectedSessions: Map<string, RejectedCampusSession> = new Map<string, RejectedCampusSession>()
-  private silentFlights: Map<string, Promise<string>> = new Map<string, Promise<string>>()
+  private silentFlights: Map<string, SilentServiceFlight> = new Map<string, SilentServiceFlight>()
   private silentRetryAfter: Map<string, number> = new Map<string, number>()
   private silentErrors: Map<string, Error> = new Map<string, Error>()
   private recoveryDiagnostics: Map<string, string> = new Map<string, string>()
@@ -87,9 +109,9 @@ export class FduRepository extends BaseRepository {
   /** Brief route hint avoids repeating a 3-second LAN timeout for every building off campus. */
   private classroomDirectRetryAfter: number = 0
 
-  async restoreSession(person: Person): Promise<void> {
-    if (!person.isLoggedIn()) return
-    if (this.credentialId !== person.getStudentId() || this.campusCookies !== person.getToken()) {
+  async restoreSession(person: Person): Promise<boolean> {
+    if (!person.isLoggedIn()) return false
+    if (this.credentialId !== person.getStudentId()) {
       this.sessionEpoch++
       this.authenticationEpoch++
       this.credentialPw = ''
@@ -110,37 +132,58 @@ export class FduRepository extends BaseRepository {
     const epoch: number = this.sessionEpoch
     this.credentialId = person.getStudentId()
     CampusCredentialStore.bind(this.credentialId)
-    this.campusCookies = person.getToken()
     this.httpUtil.setPerson(person)
     CampusCookies.resume()
-    await CampusCookies.restore(this.credentialId)
-    if (epoch !== this.sessionEpoch) return
+    const restored = await CampusCookies.restore(this.credentialId)
+    if (epoch !== this.sessionEpoch) return false
+    this.campusCookies = restored?.mainCookies || person.getToken()
+    if (restored !== undefined) this.restoreServices(restored.sessions)
     // Old releases stored the dining service's token in Person. Do not label
     // it as ehall after changing the main entry: persisted per-origin sessions
     // and the browser jar supply their actual owners below.
+    let raw: string = ''
     try {
-      const raw = await PreferencesUtil.getInstance().getString('campus_service_sessions', '')
-      if (!raw || epoch !== this.sessionEpoch) return
-      const saved = JSON.parse(raw) as SavedCampusSessions
-      if (saved.owner !== this.credentialId || !Array.isArray(saved.sessions)) return
-      for (const session of saved.sessions) {
-        if (typeof session.service === 'string' && typeof session.cookies === 'string' &&
-          FduAuthPolicy.isCampusUrl(session.service) && !FduAuthPolicy.isIdUrl(session.service)) {
-          this.serviceSessions.set(CampusService.sessionKey(session.service), session.cookies)
-        }
+      raw = await PreferencesUtil.getInstance().getString('campus_service_sessions', '')
+      if (epoch !== this.sessionEpoch) return false
+      if (raw) {
+        const saved = JSON.parse(raw) as SavedCampusSessions
+        if (saved?.owner === this.credentialId && Array.isArray(saved.sessions)) this.restoreServices(saved.sessions)
       }
     } catch (e) {
       // An old/malformed cache can be rebuilt through official browser SSO.
     }
+    if (epoch !== this.sessionEpoch) return false
+    if (!raw && !person.getToken()) return true
+    // Keep the old record readable until the new encrypted snapshot is durable.
+    // A locked key or preference write failure can be retried next launch.
+    const saved = await this.saveSessions()
+    if (!saved || epoch !== this.sessionEpoch) return false
+    if (raw) await this.removeLegacySessions().catch(() => {})
+    return epoch === this.sessionEpoch
   }
 
-  private saveSessions(): Promise<void> {
+  private restoreServices(sessions: SavedCampusSession[]): void {
+    for (const session of sessions) {
+      if (typeof session?.service !== 'string' || typeof session.cookies !== 'string' ||
+        !FduAuthPolicy.isCampusUrl(session.service) || FduAuthPolicy.isIdUrl(session.service)) continue
+      const key = CampusService.sessionKey(session.service)
+      if (!this.serviceSessions.has(key)) this.serviceSessions.set(key, session.cookies)
+    }
+  }
+
+  private saveSessions(): Promise<boolean> {
     const sessions: SavedCampusSession[] = []
     this.serviceSessions.forEach((cookies: string, service: string) => sessions.push({ service: service, cookies: cookies }))
-    const saved: SavedCampusSessions = { owner: this.credentialId, sessions: sessions }
-    const json: string = JSON.stringify(saved)
-    this.storageQueue = this.storageQueue.catch(() => {}).then(() =>
-      PreferencesUtil.getInstance().putString('campus_service_sessions', json))
+    const snapshot: CampusServiceSnapshot = { mainCookies: this.campusCookies, sessions: sessions }
+    return CampusCookies.persist(snapshot)
+  }
+
+  private removeLegacySessions(): Promise<void> {
+    this.storageQueue = this.storageQueue.catch(() => {}).then(async (): Promise<void> => {
+      const prefs = PreferencesUtil.getInstance()
+      try { await prefs.remove('campus_service_sessions') }
+      catch (e) { await prefs.putString('campus_service_sessions', '') }
+    })
     return this.storageQueue
   }
 
@@ -211,9 +254,8 @@ export class FduRepository extends BaseRepository {
         gender: '',
         avatarUrl: '',
       }
-      // The campus session IS a cookie, not a bearer token; it is stored in
-      // the token slot so `isLoggedIn()` reflects reality. Campus requests
-      // must send it as a Cookie header (see sessionCookies()).
+      // The login result can expose its in-memory Cookie to current callers.
+      // Person serialization keeps only the authenticated profile.
       const person = new Person(info, cookies)
       this.httpUtil.setPerson(person)
 
@@ -273,8 +315,6 @@ export class FduRepository extends BaseRepository {
       this.credentialBlocked = false
       this.credentialFailure = null
       await this.saveSessions()
-      this.requireAuthentication(epoch, authenticationEpoch)
-      await CampusCookies.persist()
       this.requireAuthentication(epoch, authenticationEpoch)
       return cookies
     })
@@ -409,6 +449,20 @@ export class FduRepository extends BaseRepository {
     return service === CampusService.LIFE_CODE ? service : CampusService.sessionKey(service)
   }
 
+  private static webVpnTransportBackoff(error: HttpError, diagnostics: string): HttpError {
+    return new HttpError(error.statusCode, error.code, error.message, error.body, error.transportPhase,
+      error.authenticationRecovery, diagnostics + '\n' + error.diagnostics)
+  }
+
+  /** An explicit read can reconsider WebVPN connectivity without resubmitting a password. */
+  retryWebVpnTransport(): void {
+    const key: string = this.verificationKey(ForumRoute.LOGIN_URL)
+    const failure = this.silentErrors.get(key)
+    if (this.silentFlights.has(key) || !(failure instanceof HttpError) || !failure.isTransientTransport()) return
+    this.silentRetryAfter.delete(key)
+    this.silentErrors.delete(key)
+  }
+
   /** A missing service session may silently redeem shared SSO once. Identity
    * and protocol backoff remains five minutes; transient read transport errors
    * receive a short cooldown instead of freezing a recovered network.
@@ -416,21 +470,26 @@ export class FduRepository extends BaseRepository {
    * coalesces dashboard cards. Safe reads may renew a rejected ID session with
    * OS-protected credentials once; this path never presents UI. */
   private async resumeService(service: string, refreshExisting: boolean = false,
-    readOptions?: CampusSsoReadOptions, recoverCredentials: boolean = true): Promise<string> {
+    deadline?: number, recoverCredentials: boolean = true): Promise<string> {
+    FduRepository.requireServiceTime(service, deadline)
     const key = this.verificationKey(service)
+    const webVpn: boolean = key === ForumRoute.VPN_ORIGIN
     const active = this.silentFlights.get(key)
-    if (active !== undefined) return active
+    if (active !== undefined) return this.joinSilentFlight(active, service, deadline, recoverCredentials)
     const epoch = this.sessionEpoch
     const authEpoch = this.authenticationEpoch
     if (!this.credentialId) return ''
     if (Date.now() < (this.silentRetryAfter.get(key) ?? 0)) {
       const failure = this.silentErrors.get(key)
+      if (webVpn && failure instanceof HttpError && failure.isTransientTransport()) {
+        throw FduRepository.webVpnTransportBackoff(failure, 'webvpnAttempt=skipped; reason=service-transport-backoff')
+      }
       if (failure !== undefined) throw failure
       return ''
     }
-    // A valid portal session can outlive the ID session. The history recovery
-    // must check its protected page before deciding whether SSO is needed.
-    if (readOptions === undefined && !await CampusCookies.hasIdSession()) {
+    // A bounded dorm read needs the protected service proof even when the
+    // shared ID Cookie is absent.
+    if (deadline === undefined && !await CampusCookies.hasIdSession()) {
       const available = recoverCredentials ? this.credentialPw || await CampusCredentialStore.load(this.credentialId) : ''
       if (!available) {
         this.recoveryDiagnostics.set(key, 'sso=unavailable; idCandidate=false; credentialCandidate=false\n' +
@@ -441,9 +500,11 @@ export class FduRepository extends BaseRepository {
     }
     if (epoch !== this.sessionEpoch || authEpoch !== this.authenticationEpoch) return ''
     const joined = this.silentFlights.get(key)
-    if (joined !== undefined) return joined
-    const task = this.authQueue.then(async (): Promise<string> => {
+    if (joined !== undefined) return this.joinSilentFlight(joined, service, deadline, recoverCredentials)
+    const flight = new SilentServiceFlight(deadline, recoverCredentials)
+    flight.task = this.authQueue.then(async (): Promise<string> => {
       if (epoch !== this.sessionEpoch || authEpoch !== this.authenticationEpoch) return ''
+      const readOptions = FduRepository.serviceReadOptions(service, flight.deadline, refreshExisting)
       const existing = this.cookiesFor(service)
       if (!refreshExisting && existing && !this.needsVerification(service)) return existing
       this.silentRetryAfter.set(key, Date.now() + 300000)
@@ -455,12 +516,16 @@ export class FduRepository extends BaseRepository {
         try { result = await login.resume(service, this.authenticationEntry(service), readOptions) }
         catch (e) {
           if (!(e instanceof FduLoginError) || e.failure !== FduLoginFailure.ENHANCED_AUTH_REQUIRED) throw e as Error
+          FduRepository.requireServiceTime(service, flight.deadline)
+          if (epoch !== this.sessionEpoch || authEpoch !== this.authenticationEpoch) return ''
           this.recoveryDiagnostics.set(key, e.diagnostics)
-          const renewed = recoverCredentials ? await this.recoverWithCredential(login, service, epoch, authEpoch) : null
+          if (flight.credentialDeadline !== undefined && flight.credentialDeadline <= Date.now()) throw e
+          const renewed = await this.recoverWithCredential(login, service, epoch, authEpoch, flight)
           if (renewed === null) throw e
           result = renewed
         }
         if (epoch !== this.sessionEpoch || authEpoch !== this.authenticationEpoch) return ''
+        FduRepository.requireServiceTime(service, flight.deadline)
         const cookies = result.serviceCookies ?? ''
         if (cookies) {
           if (service === CampusService.DORM && result.dormResponse !== undefined) {
@@ -470,68 +535,109 @@ export class FduRepository extends BaseRepository {
           this.clearRejectedOrigin(service)
           await this.saveSessions()
           if (epoch !== this.sessionEpoch || authEpoch !== this.authenticationEpoch) return ''
-          await CampusCookies.persist()
-          if (epoch !== this.sessionEpoch || authEpoch !== this.authenticationEpoch) return ''
         }
         return cookies
       } catch (e) {
         if (epoch !== this.sessionEpoch || authEpoch !== this.authenticationEpoch) return ''
+        if (FduRepository.isServiceTimeError(e)) {
+          this.silentRetryAfter.delete(key)
+          throw e as HttpError
+        }
         if (e instanceof FduLoginError && e.failure === FduLoginFailure.ENHANCED_AUTH_REQUIRED) {
-          if (readOptions?.historyQuery !== undefined) {
-            // Only an actual official login landing rejects the session. A
-            // transport timeout alone must never create a verification storm.
-            const previous: string = this.cookiesFor(service)
-            if (previous) this.rejectedSessions.set(service, new RejectedCampusSession(previous))
-            throw this.verificationFailure(service, true, e as Error)
-          }
           return ''
         }
-        if (e instanceof HttpError && e.isNetworkFailure() && !e.authenticationRecovery &&
-          this.credentialFailure !== e && [0, 2300005, 2300006, 2300007, 2300028, 2300052, 2300055, 2300056, 2300999].includes(e.code)) {
+        // A WebVPN SSO read may recover before the password-submission cooldown ends.
+        if (e instanceof HttpError && e.isTransientTransport() && (webVpn || this.credentialFailure !== e)) {
           this.silentRetryAfter.set(key, Date.now() + 5000)
         }
         this.silentErrors.set(key, e as Error)
         throw e as Error
       }
     })
-    this.silentFlights.set(key, task)
-    this.authQueue = task.then(() => {}, () => {})
-    try { return await task } finally { if (this.silentFlights.get(key) === task) this.silentFlights.delete(key) }
+    this.silentFlights.set(key, flight)
+    const clear = (): void => {
+      if (this.silentFlights.get(key) === flight) this.silentFlights.delete(key)
+    }
+    this.authQueue = flight.task.then(clear, clear)
+    return FduRepository.waitForService(service, deadline, () => flight.task)
+  }
+
+  private joinSilentFlight(flight: SilentServiceFlight, service: string, deadline: number | undefined,
+    recoverCredentials: boolean): Promise<string> {
+    return FduRepository.waitForService(service, deadline, () => {
+      flight.join(deadline, recoverCredentials)
+      return flight.task
+    })
   }
 
   /** Called only after the protected SSO read reached an official login page.
    * The shared auth queue and account-wide cooldown bound password submissions
    * across sibling services. This path never presents Web UI or replays writes. */
   private async recoverWithCredential(login: FduLogin, service: string,
-    epoch: number, authEpoch: number): Promise<FduSession | null> {
+    epoch: number, authEpoch: number, flight: SilentServiceFlight): Promise<FduSession | null> {
     const key = this.verificationKey(service)
     const previous = this.recoveryDiagnostics.get(key) ?? ''
     if (this.credentialBlocked || Date.now() < this.credentialRetryAfter) {
       this.recoveryDiagnostics.set(key, previous + '\ncredentialRecovery=account-backoff')
       // A sibling's password-renewal transport/protocol failure is still that
       // exact failure, not proof that this service now requires user MFA.
+      if (key === ForumRoute.VPN_ORIGIN && this.credentialFailure instanceof HttpError &&
+        this.credentialFailure.isTransientTransport()) {
+        throw FduRepository.webVpnTransportBackoff(this.credentialFailure, 'credentialAttempt=skipped; reason=credential-transport-backoff')
+      }
       if (this.credentialFailure !== null) throw this.credentialFailure
       return null
     }
     const owner = this.credentialId
     const password = this.credentialPw || await CampusCredentialStore.load(owner)
     this.requireAuthentication(epoch, authEpoch)
+    FduRepository.requireServiceTime(service, flight.deadline)
+    if (flight.credentialDeadline !== undefined && flight.credentialDeadline <= Date.now()) return null
     if (!password) {
       this.recoveryDiagnostics.set(key, previous + '\ncredentialRecovery=unavailable; ' + CampusCredentialStore.diagnostics())
       return null
     }
-    this.credentialRetryAfter = Date.now() + 300000
-    this.credentialFailure = null
-    this.recoveryDiagnostics.set(key, previous + '\ncredentialRecovery=attempt; candidate=true')
+    let submitted: boolean = false
+    let deadlineLimited: boolean = false
+    this.recoveryDiagnostics.set(key, previous + '\ncredentialRecovery=preflight; candidate=true')
     try {
-      const result = await login.login(service, owner, password)
+      const remainingBudget = (): number => {
+        this.requireAuthentication(epoch, authEpoch)
+        const deadline = flight.credentialDeadline
+        const remaining: number = deadline === undefined ? FduLogin.STEP_TIMEOUT_MS : deadline - Date.now()
+        if (remaining <= 0) throw FduRepository.serviceTimeError(service)
+        deadlineLimited = deadline !== undefined && remaining <= FduLogin.STEP_TIMEOUT_MS
+        return remaining
+      }
+      const beforeDispatch = (): void => {
+        remainingBudget()
+        submitted = true
+        this.credentialRetryAfter = Date.now() + 300000
+        this.credentialFailure = null
+        this.recoveryDiagnostics.set(key, previous + '\ncredentialRecovery=attempt; candidate=true')
+      }
+      const result = await login.login(service, owner, password, remainingBudget, beforeDispatch)
       this.requireAuthentication(epoch, authEpoch)
-      const renewed = result.serviceCookies ? result : await login.resume(service, result.targetUrl)
+      remainingBudget()
+      const renewed = result.serviceCookies ? result : await login.resume(service, result.targetUrl,
+        FduRepository.serviceReadOptions(service, flight.credentialDeadline, false))
       this.requireAuthentication(epoch, authEpoch)
       this.recoveryDiagnostics.set(key, previous + '\ncredentialRecovery=completed')
       return renewed
     } catch (e) {
       this.requireAuthentication(epoch, authEpoch)
+      if (FduRepository.isServiceTimeError(e)) {
+        // Preserve the shared SSO outcome for a longer cookie-only waiter.
+        // A caller's local deadline is never a shared credential failure.
+        FduRepository.requireServiceTime(service, flight.deadline)
+        return null
+      }
+      if (!submitted && deadlineLimited && e instanceof HttpError && e.statusCode === -1 && e.code === 2300028) {
+        // The native timeout may arrive just before the JS deadline timer.
+        const expired = FduRepository.serviceTimeError(service)
+        expired.diagnostics = e.diagnostics
+        throw expired
+      }
       if (e instanceof FduLoginError) {
         e.diagnostics = previous + '\ncredentialRecovery=failed; failure=' + String(e.failure) +
           (e.diagnostics ? '\n' + e.diagnostics : '')
@@ -546,7 +652,7 @@ export class FduRepository extends BaseRepository {
         }
         if (e.failure === FduLoginFailure.ENHANCED_AUTH_REQUIRED || e.failure === FduLoginFailure.CAPTCHA_REQUIRED) return null
       }
-      this.credentialFailure = e as Error
+      if (submitted || this.credentialBlocked) this.credentialFailure = e as Error
       throw e as Error
     }
   }
@@ -559,58 +665,45 @@ export class FduRepository extends BaseRepository {
     return error
   }
 
-  /** Called only after a completed history upload stalled before response
-   * headers. Reuse a newer local cookie first; otherwise check/redeem shared
-   * portal SSO once, without password submission, navigation or cookie reset. */
-  async recoverDormHistorySession(failedCookies: string, query: DormHistoryQuery): Promise<string> {
-    const epoch: number = this.sessionEpoch
-    const current: string = await CampusCookies.read(CampusService.cookieUrl(CampusService.MY_FUDAN))
-    if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
-    if (current && current !== failedCookies) return current
-    const options: CampusSsoReadOptions = {
-      timeoutMs: 5000, freshConnection: true, fallbackCookies: failedCookies,
-      historyQuery: { id: query.id, attempt: query.attempt, stage: 'portal-session' }
-    }
-    const recovered: string = await this.resumeService(CampusService.MY_FUDAN, true, options, false)
-    if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
-    return recovered || current || failedCookies
+  private static isServiceRejection(error: Object, policy: CampusSessionPolicy): boolean {
+    // Forum HTTP 401 belongs to JWT refresh. A WebVPN challenge is status -2.
+    return error instanceof HttpError && !error.authenticationRecovery &&
+      (error.statusCode === -2 || (error.statusCode === 401 && policy === CampusSessionPolicy.Read))
   }
 
   async withService<T>(service: string, action: (cookies: string) => Promise<T>,
-    renewOnUnauthorized: boolean = true, deadline?: number, renewOnVerification: boolean = false): Promise<T> {
+    policy: CampusSessionPolicy = CampusSessionPolicy.Read, deadline?: number): Promise<T> {
     const epoch = this.sessionEpoch
-    let cookies = await this.ensureSession(service, deadline, renewOnUnauthorized || renewOnVerification)
+    const recoverRead: boolean = policy !== CampusSessionPolicy.SingleAttempt
+    let cookies = await this.ensureSession(service, deadline, recoverRead)
     if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
     try {
-      const result = await action(cookies)
+      const result = await FduRepository.waitForService(service, deadline, () => action(cookies))
       if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
       return result
     } catch (e) {
       // Only renew an actually rejected session, never turn a genuine HTTP 500
       // or a parser failure into an endless sequence of verification windows.
-      if (epoch !== this.sessionEpoch || !(e instanceof HttpError) || e.authenticationRecovery ||
-        (e.statusCode !== -2 && (e.statusCode !== 401 || !renewOnUnauthorized))) throw e as Error
-      let rejection: HttpError = e as HttpError
+      if (epoch !== this.sessionEpoch || !FduRepository.isServiceRejection(e, policy)) throw e as Error
+      const initialRejection = e as HttpError
+      let rejection: HttpError = initialRejection
       // A concurrent browser completion may have rotated this path's cookies.
       // Retry only a read with a genuinely different local session, never open
       // verification or replay mutations from a response handler.
-      const current = await CampusCookies.read(CampusService.cookieUrl(service))
+      const current = await FduRepository.waitForService(service, deadline,
+        () => CampusCookies.read(CampusService.cookieUrl(service)))
       if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
-      // Forum HTTP 401 belongs to JWT refresh, while -2 is a VPN login
-      // redirect. Allow safe reads to recover the latter independently.
-      const recoverRead: boolean = renewOnUnauthorized || (renewOnVerification && e.statusCode === -2)
       if (current && current !== cookies && recoverRead) {
         cookies = current
         this.serviceSessions.set(CampusService.sessionKey(service), current)
         try {
-          const result = await action(current)
+          const result = await FduRepository.waitForService(service, deadline, () => action(current))
           if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
           this.rejectedSessions.delete(service)
           return result
         } catch (retryError) {
           if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
-          if (!(retryError instanceof HttpError) || retryError.authenticationRecovery || (retryError.statusCode !== -2 && retryError.statusCode !== 401) ||
-            (retryError.statusCode === 401 && !renewOnUnauthorized)) throw retryError as Error
+          if (!FduRepository.isServiceRejection(retryError, policy)) throw retryError as Error
           rejection = retryError as HttpError
           if (this.cookiesFor(service) === current) this.rejectedSessions.set(service, new RejectedCampusSession(current))
           // A rotated auxiliary/session Cookie can still be unauthenticated.
@@ -622,20 +715,19 @@ export class FduRepository extends BaseRepository {
       if (this.cookiesFor(service) === cookies) this.rejectedSessions.set(service, new RejectedCampusSession(cookies))
       // A read may redeem existing ID/CAS SSO, then use a protected credential
       // once if ID explicitly requires login. No navigation occurs. Success permits one read retry;
-      // mutations pass false and never enter this path.
+      // single-attempt operations stop before this path.
       if (recoverRead) {
-        const resumed = await this.resumeBefore(service, deadline)
+        const resumed = await this.resumeService(service, false, deadline)
         if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
         if (resumed) {
           try {
-            const result = await action(resumed)
+            const result = await FduRepository.waitForService(service, deadline, () => action(resumed))
             if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
             return result
           }
           catch (retryError) {
             if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
-            if (!(retryError instanceof HttpError) || retryError.authenticationRecovery || (retryError.statusCode !== -2 && retryError.statusCode !== 401) ||
-            (retryError.statusCode === 401 && !renewOnUnauthorized)) throw retryError as Error
+            if (!FduRepository.isServiceRejection(retryError, policy)) throw retryError as Error
             rejection = retryError as HttpError
             if (this.cookiesFor(service) === resumed) this.rejectedSessions.set(service, new RejectedCampusSession(resumed))
             this.silentRetryAfter.set(this.verificationKey(service), Date.now() + 300000)
@@ -643,9 +735,10 @@ export class FduRepository extends BaseRepository {
         }
       }
       const failure = this.verificationFailure(service, true, rejection as Error)
-      if (rejection !== e) {
+      if (rejection !== initialRejection) {
         failure.diagnostics = 'Latest request rejection (status=' + String(rejection.statusCode) + '; code=' + String(rejection.code) + ')\n' +
-          failure.diagnostics + '\nInitial request rejection (status=' + String(e.statusCode) + '; code=' + String(e.code) + ')\n' + e.diagnostics
+          failure.diagnostics + '\nInitial request rejection (status=' + String(initialRejection.statusCode) +
+          '; code=' + String(initialRejection.code) + ')\n' + initialRejection.diagnostics
       }
       throw failure
     }
@@ -663,22 +756,58 @@ export class FduRepository extends BaseRepository {
     return found === undefined ? '' : found
   }
 
-  /** Local-only lookup. Refresh, theme changes and navigation never open login. */
-  private async resumeBefore(service: string, deadline?: number, recoverCredentials: boolean = true): Promise<string> {
-    if (deadline === undefined) return this.resumeService(service, false, undefined, recoverCredentials)
-    const timeoutMs: number = DormRequestPolicy.remaining(deadline)
-    if (timeoutMs <= 0) throw new HttpError(-1, 2300028,
-      '寝室电费读取超时，请稍后重新加载。 Operation timeout (phase=dorm-budget; totalBudgetMs=60000)', '', 'dorm-budget')
-    return this.resumeService(service, false, { timeoutMs, freshConnection: false, fallbackCookies: '' }, recoverCredentials)
+  private static serviceTimeError(service: string): HttpError {
+    const dorm = DormRequestPolicy.isDorm(service)
+    const phase = dorm ? 'dorm-budget' : 'campus-budget'
+    const message = dorm ? '寝室电费读取超时，请稍后重新加载。' : '校园服务读取超时，请稍后重新加载。'
+    return new HttpError(-1, 2300028, message + ' Operation timeout (phase=' + phase + ')', '', phase)
   }
 
+  private static isServiceTimeError(error: Object): boolean {
+    return error instanceof HttpError && error.statusCode === -1 && error.code === 2300028 &&
+      (error.transportPhase === 'campus-budget' || error.transportPhase === 'dorm-budget')
+  }
+
+  private static requireServiceTime(service: string, deadline?: number): void {
+    if (deadline !== undefined && deadline <= Date.now()) throw FduRepository.serviceTimeError(service)
+  }
+
+  private static serviceReadOptions(service: string, deadline: number | undefined,
+    freshConnection: boolean): CampusSsoReadOptions | undefined {
+    if (deadline === undefined && !freshConnection) return undefined
+    const timeoutMs = deadline === undefined ? (DormRequestPolicy.isDorm(service) ? DormRequestPolicy.WAIT_MS : 15000) :
+      deadline - Date.now()
+    if (timeoutMs <= 0) throw FduRepository.serviceTimeError(service)
+    return { timeoutMs, freshConnection, fallbackCookies: '' }
+  }
+
+  /** A timed-out caller stops waiting without rejecting the shared CAS task. */
+  private static async waitForService<T>(service: string, deadline: number | undefined, read: () => Promise<T>): Promise<T> {
+    if (deadline === undefined) return read()
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw FduRepository.serviceTimeError(service)
+    let timer: number = -1
+    const timeout = new Promise<T>((_resolve, reject) => {
+      timer = setTimeout(() => reject(FduRepository.serviceTimeError(service)), remaining)
+    })
+    try {
+      const result = await Promise.race([read(), timeout])
+      FduRepository.requireServiceTime(service, deadline)
+      return result
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /** Refresh, theme changes and navigation never open login. */
   async ensureSession(service: string, deadline?: number, recoverCredentials: boolean = true): Promise<string> {
     if (this.credentialId.length === 0 && !this.cookiesFor(service)) {
       throw new HttpError(-2, 0,
         '请先登录复旦账号，再查询校园服务。茶楼账号与校园账号分别登录。', '')
     }
     const epoch = this.sessionEpoch
-    const browser = await CampusCookies.read(CampusService.cookieUrl(service))
+    const browser = await FduRepository.waitForService(service, deadline,
+      () => CampusCookies.read(CampusService.cookieUrl(service)))
     if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
     const snapshot = this.cookiesFor(service)
     const profileService = CampusService.sessionKey(service) === CampusService.sessionKey(CampusService.EHALL)
@@ -695,12 +824,12 @@ export class FduRepository extends BaseRepository {
       // Do not resend a known rejected cookie when the short lifecycle backoff
       // expires. Shared SSO can repair it once; unsuccessful SSO has its own
       // five-minute cooldown and explicit verification always bypasses it.
-      const repaired = await this.resumeBefore(service, deadline, recoverCredentials)
+      const repaired = await this.resumeService(service, false, deadline, recoverCredentials)
       if (repaired) return repaired
       throw this.verificationFailure(service, true)
     }
     if (existing) return existing
-    const resumed = await this.resumeBefore(service, deadline, recoverCredentials)
+    const resumed = await this.resumeService(service, false, deadline, recoverCredentials)
     if (resumed) return resumed
     throw this.verificationFailure(service, false)
   }
@@ -744,7 +873,7 @@ export class FduRepository extends BaseRepository {
     this.credentialFailure = null
     this.rejectedSessions.clear()
     this.graduateVerificationService = GraduateRepository.TIMETABLE_HOSTS[0] + GraduateRepository.TIMETABLE_PATH
-    this.saveSessions().catch(() => {})
+    this.removeLegacySessions().catch(() => {})
   }
 
   /** A known campus account can use memory credentials or continue browser SSO. */
@@ -1030,26 +1159,23 @@ export class FduRepository extends BaseRepository {
       return await this.withService(CampusService.DORM, async (cookies: string) => {
         repository.setSession(cookies)
         return repository.getDormElectricity(force, DormRequestPolicy.remaining(deadline), serial)
-      }, true, deadline)
+      }, CampusSessionPolicy.Read, deadline)
     } catch (error) {
       // Match upstream's failed-read continuation without its broad re-login:
       // only timeout GETs or unexpected HTML from the JSON endpoint may try
       // existing ID SSO once. Plain format errors/HTTP 500 never renew login.
       // A renewed service must prove actual JSON data before being accepted.
       const recoverable: boolean = error instanceof HttpError && error.code === 2300028 && error.statusCode === -1 &&
-        error.transportPhase !== 'dorm-sso' ||
+        error.transportPhase !== 'dorm-sso' && error.transportPhase !== 'dorm-budget' ||
         error instanceof ZlappDataFormatError && error.isHtml
       if (epoch !== this.sessionEpoch || !recoverable ||
-        !await CampusCookies.hasIdSession() || epoch !== this.sessionEpoch) throw error as Error
-      const remaining: number = DormRequestPolicy.remaining(deadline)
-      if (remaining <= 0) throw error as Error
+        deadline <= Date.now() || !await FduRepository.waitForService(CampusService.DORM, deadline,
+          () => CampusCookies.hasIdSession()) || epoch !== this.sessionEpoch) throw error as Error
       if (this.dormRepairEpoch === epoch && Date.now() < this.dormRepairRetryAfter) throw error as Error
       this.dormRepairEpoch = epoch; this.dormRepairRetryAfter = Date.now() + 300000
       let cookies: string
       try {
-        cookies = await this.resumeService(CampusService.DORM, true, {
-          timeoutMs: remaining, freshConnection: true, fallbackCookies: ''
-        })
+        cookies = await this.resumeService(CampusService.DORM, true, deadline)
       } catch (recoveryError) {
         // Unexpected HTML at a JSON endpoint is not evidence of expired ID.
         // Keep the original concrete read failure and attach the failed proof.
@@ -1062,8 +1188,10 @@ export class FduRepository extends BaseRepository {
       }
       if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
       if (!cookies) throw error as Error
-      repository.setSession(cookies)
-      const result: ElectricityInfo = await repository.getDormElectricity(true, DormRequestPolicy.remaining(deadline), serial)
+      const result: ElectricityInfo = await FduRepository.waitForService(CampusService.DORM, deadline, () => {
+        repository.setSession(cookies)
+        return repository.getDormElectricity(true, DormRequestPolicy.remaining(deadline), serial)
+      })
       if (epoch !== this.sessionEpoch) throw new Error('校园账号已切换，请重新加载')
       return result
     }
@@ -1140,7 +1268,6 @@ export class FduRepository extends BaseRepository {
    * Get course grades for the current semester.
    *
    * Same GPA service ticket: the grade sheet lives under the same `refer=` path.
-   * (Still no caller — kept so the ported surface stays intact.)
    */
   async getCourseGrades(semesterId: string = ''): Promise<CourseGrade[]> {
     AcademicAccount.requireSelection()
@@ -1153,31 +1280,7 @@ export class FduRepository extends BaseRepository {
     })
   }
 
-  /**
-   * Get the timetable for a week.
-   *
-   * `week <= 0` means the current teaching week, derived from the semester's
-   * start date. Upstream expands each activity into one entry per period; this
-   * renderer draws a start–end range, so one entry per activity carries the same
-   * information.
-   */
-  async getTimetable(week: number = 0): Promise<TimeTableEntry[]> {
-    AcademicAccount.requireSelection()
-    if (AcademicAccount.isGraduate()) return GraduateRepository.entries(await this.getGraduateCourses(), week)
-    return this.withService(CampusService.TIMETABLE, async (cookies: string) => {
-      const repository = JwglRepository.getInstance()
-      repository.setSession(cookies)
-      return repository.getTimetable(week)
-    })
-  }
-
-  /**
-   * Get the course activities of the current semester.
-   *
-   * Same timetable service ticket and the same print-data payload as
-   * getTimetable(), unexpanded and unfiltered by week. (Still no caller — kept
-   * so the ported surface stays intact.)
-   */
+  /** Reads whole-semester activities, leaving week selection to the timetable model and views. */
   async getCourses(semesterId: string = ''): Promise<Course[]> {
     AcademicAccount.requireSelection()
     if (AcademicAccount.isGraduate()) return this.getGraduateCourses()

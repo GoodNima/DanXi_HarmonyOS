@@ -8,18 +8,42 @@ export class TimetableSchedule {
   static readonly UNITS: number[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
   static readonly COLORS: string[] = ['#3578BA', '#387C54', '#97651D', '#7952A4', '#A04D76', '#277F85']
 
-  static key(course: Course): string {
+  private static meetingKey(course: Course, weeks: number[]): string {
     return JSON.stringify([course.code, course.name, course.teachers, course.room, course.weekday,
-      course.startUnit, course.endUnit, course.weekIndexes])
+      course.startUnit, course.endUnit, weeks])
   }
 
-  static valid(course: Course): boolean {
+  static key(course: Course): string {
+    // An imported Sunday must not share its key with a manual course whose
+    // teaching weeks happen to match the unadjusted JWGL weeks.
+    return course.jwglWeekIndexes === undefined ? TimetableSchedule.meetingKey(course, course.weekIndexes) :
+      'jwgl:' + TimetableSchedule.meetingKey(course, course.jwglWeekIndexes)
+  }
+
+  private static isHidden(course: Course, hidden: string[]): boolean {
+    return hidden.includes(TimetableSchedule.key(course)) ||
+      (course.jwglWeekIndexes !== undefined && hidden.includes(TimetableSchedule.meetingKey(course, course.jwglWeekIndexes)))
+  }
+
+  /** JWGL labels Sundays as the first day of the following teaching week
+   * (DanXi Flutter #715). The Sunday before the first Monday stays outside
+   * the timetable. Retain the reported mask for official-course identity. */
+  static alignJwglSunday(course: Course): void {
+    if (course.weekday !== 7 || course.jwglWeekIndexes !== undefined || !Array.isArray(course.weekIndexes) ||
+      course.weekIndexes.length === 0) return
+    course.jwglWeekIndexes = course.weekIndexes
+    course.weekIndexes = course.weekIndexes.filter((week: number) => week > 1).map((week: number) => week - 1)
+  }
+
+  /** Official activities can have no teaching weeks, including a Sunday before term starts. */
+  static valid(course: Course, allowEmptyWeeks: boolean = false): boolean {
     return typeof course.name === 'string' && course.name.trim().length > 0 &&
       Array.isArray(course.teachers) && Array.isArray(course.weekIndexes) &&
       Number.isInteger(course.weekday) && course.weekday >= 1 && course.weekday <= 7 &&
       Number.isInteger(course.startUnit) && course.startUnit >= 1 &&
       Number.isInteger(course.endUnit) && course.endUnit >= course.startUnit && course.endUnit <= 15 &&
-      course.weekIndexes.length > 0 && course.weekIndexes.every((week: number) => Number.isInteger(week) && week >= 1 && week <= 30)
+      (allowEmptyWeeks || course.weekIndexes.length > 0) &&
+      course.weekIndexes.every((week: number) => Number.isInteger(week) && week >= 1 && week <= 30)
   }
 
   /** Graduate endpoints report consecutive periods separately. Merge only when
@@ -28,13 +52,15 @@ export class TimetableSchedule {
     const sorted = courses.filter((course: Course) => TimetableSchedule.valid(course))
       .map((course: Course): Course => ({ id: course.id, code: course.code, name: course.name,
         teachers: course.teachers.slice(), room: course.room, weekday: course.weekday,
-        startUnit: course.startUnit, endUnit: course.endUnit, weekIndexes: course.weekIndexes.slice().sort((a: number, b: number) => a - b) }))
+        startUnit: course.startUnit, endUnit: course.endUnit, weekIndexes: course.weekIndexes.slice().sort((a: number, b: number) => a - b),
+        jwglWeekIndexes: course.jwglWeekIndexes?.slice().sort((a: number, b: number) => a - b) }))
       .sort((a: Course, b: Course) => a.weekday - b.weekday || a.startUnit - b.startUnit)
     const result: Course[] = []
     for (const course of sorted) {
       const previous = result.find((row: Course) => row.weekday === course.weekday && row.name === course.name &&
         row.code === course.code && row.room === course.room && row.teachers.join('|') === course.teachers.join('|') &&
-        row.weekIndexes.join(',') === course.weekIndexes.join(',') && row.endUnit + 1 === course.startUnit)
+        (row.jwglWeekIndexes ?? row.weekIndexes).join(',') === (course.jwglWeekIndexes ?? course.weekIndexes).join(',') &&
+        row.endUnit + 1 === course.startUnit)
       if (previous) previous.endUnit = course.endUnit
       else if (!result.some((row: Course) => TimetableSchedule.key(row) === TimetableSchedule.key(course))) result.push(course)
     }
@@ -43,10 +69,10 @@ export class TimetableSchedule {
 
   static display(official: Course[], edits: ScheduleEdits): Course[] {
     const seen: Set<string> = new Set<string>()
-    return official.filter((course: Course) => !edits.hidden.includes(TimetableSchedule.key(course)))
+    return official.filter((course: Course) => !TimetableSchedule.isHidden(course, edits.hidden))
       .concat(edits.added.filter((course: Course) => TimetableSchedule.valid(course)))
       .filter((course: Course): boolean => {
-        const key: string = TimetableSchedule.key(course)
+        const key: string = TimetableSchedule.meetingKey(course, course.weekIndexes)
         if (seen.has(key)) return false
         seen.add(key)
         return true
@@ -127,7 +153,7 @@ export class TimetableSchedule {
     const seen: string[] = []
     for (const course of courses.filter((row: Course) => TimetableSchedule.valid(row))) {
       for (const week of course.weekIndexes) {
-        const key = TimetableSchedule.key(course) + ':' + String(week)
+        const key = TimetableSchedule.meetingKey(course, course.jwglWeekIndexes ?? course.weekIndexes) + ':' + String(week)
         if (seen.includes(key)) continue
         seen.push(key)
         const date = TimetableSchedule.day(start, week, course.weekday)

@@ -146,21 +146,12 @@ export class CardRepository extends BaseRepository {
   /**
    * Pull the CSRF token out of `<meta name="_csrf" content="...">`.
    *
-   * The attribute order is not guaranteed, so both orders are tried. Returns ''
-   * when absent; the caller decides whether that is fatal (it is: a consume
-   * query without `_csrf` is rejected, and silently sending an empty token would
-   * look like an expired session).
+   * Returns '' when the actual meta name or content is absent. A consume
+   * query without a CSRF token must stop before submitting the request.
    */
   static parseCsrf(html: string): string {
-    const nameFirst = /<meta[^>]*name=["']?_csrf["']?[^>]*content=["']([^"']+)["']/i.exec(html)
-    if (nameFirst !== null) {
-      return nameFirst[1]
-    }
-    const contentFirst = /<meta[^>]*content=["']([^"']+)["'][^>]*name=["']?_csrf["']?/i.exec(html)
-    if (contentFirst !== null) {
-      return contentFirst[1]
-    }
-    return ''
+    const meta = CampusHtml.parse(html).findByAttribute('meta', 'name', '_csrf')
+    return meta?.attributes['content'] ?? ''
   }
 
   /**
@@ -489,10 +480,14 @@ export class CardRepository extends BaseRepository {
 
   private static readRecordPage(body: string): CardRecord[] {
     const html = CardRepository.extractCdata(body)
-    if (!/<tbody\b/i.test(html) && !/暂无|没有.*记录|无交易记录|查询结果为空/.test(html)) {
+    const table = /<tbody\b[^>]*>([\s\S]*?)<\/tbody>/i.exec(html)
+    const records = CardRepository.parseRecords(html)
+    const empty = /暂无(?:相关)?(?:数据|记录|交易|消费)|没有[^<]*记录|无交易记录|查询结果为空/.test(html)
+    // A status row such as “处理中” is a failed read, even inside a table.
+    if (!empty && (table === null || (records.length === 0 && /<td\b/i.test(table[1])))) {
       throw new HttpError(200, 0, '无法解析一卡通交易记录，请重试。', '')
     }
-    return CardRepository.parseRecords(html)
+    return records
   }
 
   private async postConsumePage(fields: Record<string, string>): Promise<HttpResponse> {

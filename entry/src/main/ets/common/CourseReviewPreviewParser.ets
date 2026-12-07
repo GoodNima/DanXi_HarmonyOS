@@ -1,4 +1,5 @@
-import { CourseReviewSummary } from '../model/CourseReview'
+import { CourseReviewSummary, ReviewRating } from '../model/CourseReview'
+import { CourseReviewWire } from '../model/CourseReviewWire'
 
 /** Only aggregate fields cross back to the UI; review bodies stay in the worker. */
 export class CourseReviewPreviewCourse {
@@ -28,14 +29,13 @@ export class CourseReviewPreviewParser {
       value.courses.push(course)
     } else {
       const group = CourseReviewPreviewParser.record(raw)
-      value.id = CourseReviewPreviewParser.integer(group['id'])
-      value.name = typeof group['name'] === 'string' ? group['name'] as string : ''
+      value.id = CourseReviewWire.integer(group['id'])
+      value.name = CourseReviewWire.text(group['name'])
       if (value.id <= 0 || !value.name) throw new Error('Invalid course review group')
-      const count = group['review_count']
-      if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) value.reviewCount = count
-      const courses = group['course_list'] ?? group['courseList']
-      if (!Array.isArray(courses)) throw new Error('Invalid course review courses')
-      for (const course of courses as Object[]) value.courses.push(CourseReviewPreviewParser.course(CourseReviewPreviewParser.record(course)))
+      value.reviewCount = CourseReviewWire.count(group['review_count'])
+      const courses = CourseReviewWire.courses(group)
+      if (courses === undefined) throw new Error('Invalid course review courses')
+      for (const course of courses) value.courses.push(CourseReviewPreviewParser.course(CourseReviewPreviewParser.record(course)))
       if (value.courses.length === 0 && value.reviewCount === undefined) value.reviewCount = 0
     }
     CourseReviewPreviewParser.summarize(value)
@@ -58,21 +58,20 @@ export class CourseReviewPreviewParser {
   }
   private static course(raw: Record<string, Object>): CourseReviewPreviewCourse {
     const value = new CourseReviewPreviewCourse()
-    value.id = CourseReviewPreviewParser.integer(raw['id'])
+    value.id = CourseReviewWire.integer(raw['id'])
     if (value.id <= 0) throw new Error('Invalid course review course identifier')
-    const reviews = raw['review_list'] ?? raw['reviewList']
-    if (Array.isArray(reviews)) CourseReviewPreviewParser.reviews(value, reviews as Object[])
+    const reviews = CourseReviewWire.reviews(raw)
+    if (reviews !== undefined) CourseReviewPreviewParser.reviews(value, reviews)
     return value
   }
   private static reviews(value: CourseReviewPreviewCourse, reviews: Object[]): void {
     for (const item of reviews) {
       const review = CourseReviewPreviewParser.record(item)
-      if (CourseReviewPreviewParser.integer(review['id']) <= 0) throw new Error('Invalid course review identifier')
+      if (CourseReviewWire.integer(review['id']) <= 0) throw new Error('Invalid course review identifier')
       let overall: number = 0
       if (review['rank'] !== undefined && review['rank'] !== null) {
         const rank = CourseReviewPreviewParser.record(review['rank'])
-        const number = rank['overall']
-        if (typeof number === 'number' && Number.isInteger(number) && number >= 1 && number <= 5) overall = number
+        overall = ReviewRating.number(rank['overall'])
       }
       // Nested course identities were validated by the full parser too. They do
       // not contribute a second time to this course's aggregate.
@@ -85,8 +84,8 @@ export class CourseReviewPreviewParser {
     value.loaded = true
   }
   private static record(value: Object): Record<string, Object> {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid course review object')
-    return value as Record<string, Object>
+    const record = CourseReviewWire.record(value)
+    if (record === null) throw new Error('Invalid course review object')
+    return record
   }
-  private static integer(value: Object | undefined): number { return typeof value === 'number' && Number.isSafeInteger(value) ? value : 0 }
 }

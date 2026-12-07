@@ -45,6 +45,7 @@ export struct ForumRemoteImage {
   private async reload(): Promise<void> {
     if (this.active && this.load !== null && this.requestedSource === this.source) return
     this.load?.cancel()
+    this.load = null
     if (!this.active) return
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext
     ForumImageCache.restore(context.cacheDir)

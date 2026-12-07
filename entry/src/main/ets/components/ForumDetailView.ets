@@ -71,6 +71,7 @@ export struct ForumDetailView {
   onBack: () => void = () => { router.back() }
   onNavigate: ((holeId: number, floorId: number, position: ForumReadingPosition | null) => void) | undefined = undefined
   @StorageLink(AppLanguage.KEY_REVISION) languageRevision: number = 0
+  @StorageLink(ForumRepository.KEY_SESSION_REVISION) @Watch('syncReplyPending') forumSessionRevision: number = 0
   @StorageLink('app_dark_mode') darkMode: boolean = false
   @StorageLink('ui_material_revision') materialRevision: number = 0
   @StorageLink(Constant.KEY_STATUS_BAR_INSET_PX) topPx: number = 0
@@ -140,6 +141,8 @@ export struct ForumDetailView {
   @State chosenDivision: number = 0
 
   private holeId: number = 0
+  private threadRevision: number = 0
+  private pendingReplies: Set<string> = new Set<string>()
   private votingIds: number[] = []
   private reloadAfterVotes: boolean = false
   private loadPendingGeneration: number = -1
@@ -402,6 +405,7 @@ export struct ForumDetailView {
     this.cancelResume()
     this.readingPosition = null; this.readingInitialized = false
     this.loadGeneration++
+    this.threadRevision++
     this.preferenceGeneration++
     this.sheetGeneration++
     this.cancelSummaryPolling()
@@ -435,6 +439,7 @@ export struct ForumDetailView {
     this.favorite = false
     this.subscribed = false
     this.holeId = this.initialRoute.holeId
+    this.syncReplyPending()
     this.navigationResume = this.initialRoute.position
     this.pendingLocate = this.navigationResume === null ? this.initialRoute.floorId : 0
     this.pendingRanking = 0
@@ -454,6 +459,7 @@ export struct ForumDetailView {
     this.preferenceReadPending = false
     this.reloadAfterVotes = false
     this.loadGeneration++
+    this.threadRevision++
     this.sheetGeneration++
     this.preferenceGeneration++
     if (this.scrollTimer >= 0) clearTimeout(this.scrollTimer)
@@ -494,6 +500,7 @@ export struct ForumDetailView {
     // was rejected. Check the type instead.
     if (this.initialRoute.holeId >= 0 || this.initialHoleId >= 0) {
       this.holeId = this.initialRoute.holeId >= 0 ? this.initialRoute.holeId : this.initialHoleId
+      this.syncReplyPending()
       this.navigationResume = this.initialRoute.position
       this.pendingLocate = this.navigationResume !== null ? 0 :
         this.initialRoute.holeId >= 0 ? this.initialRoute.floorId : this.initialFloorId
@@ -805,6 +812,9 @@ export struct ForumDetailView {
     state?.update(optimistic)
     this.replaceFloor(optimistic)
     this.repo.likeFloor(floor.floorId, target).then((updated: ForumFloor) => {
+      if (updated.floorId !== floor.floorId || (updated.holeId !== 0 && updated.holeId !== floor.holeId)) {
+        throw new Error('Unexpected forum floor identifier')
+      }
       if (this.active && generation === this.loadGeneration) { state?.update(updated); this.replaceFloor(updated) }
     }).catch((e: Object) => {
       if (!this.active || generation !== this.loadGeneration) return
@@ -820,31 +830,53 @@ export struct ForumDetailView {
     })
   }
 
+  private replyKey(holeId: number): string { return String(this.forumSessionRevision) + '/' + String(holeId) }
+
+  private syncReplyPending(): void {
+    this.isSending = this.pendingReplies.has(this.replyKey(this.holeId))
+  }
+
+  private postReply(holeId: number, content: string, targetId: number): Promise<void> {
+    const key: string = this.replyKey(holeId)
+    this.pendingReplies.add(key)
+    this.isSending = true
+    return this.repo.createFloor(holeId, ForumDetailRules.replyBody(content, targetId)).finally(() => {
+      this.pendingReplies.delete(key)
+      if (this.active) this.syncReplyPending()
+    })
+  }
+
   private sendReply(): void {
-    if (this.isSending || this.isLoading || !ForumDetailRules.canReply(this.hole) || this.needsReveal()) return
+    if (!this.active || this.isSending || this.isLoading || !ForumDetailRules.canReply(this.hole) || this.needsReveal()) return
     const content: string = this.replyText.trim()
     if (content.length === 0) {
       promptAction.showToast({ message: AppLanguage.text($r('app.string.ui_enter_a_reply'), this.languageRevision) })
       return
     }
     const submittedText: string = this.replyText
+    const submittedHole: number = this.holeId
     const targetId: number = this.replyTarget?.floorId ?? 0
-    this.isSending = true
-    this.repo.createFloor(this.holeId, ForumDetailRules.replyBody(content, targetId)).then(() => {
-      if (!this.active) return
-      this.isSending = false
+    const revision: number = this.threadRevision
+    const session: number = this.forumSessionRevision
+    const current = (): boolean => this.active && this.holeId === submittedHole && this.threadRevision === revision &&
+      session === this.forumSessionRevision
+    this.postReply(submittedHole, content, targetId).then(() => {
+      if (session === this.forumSessionRevision) AppStorage.setOrCreate<number>('forum_feed_refresh', Date.now())
+      if (!current()) return
       if (this.replyText === submittedText && (this.replyTarget?.floorId ?? 0) === targetId) {
-        this.replyText = ''
-        this.replyTarget = null
+        const expandedReply: boolean = this.showSheet && this.sheetKind === 'compose' && this.composeMode === 'reply'
+        if (!expandedReply || this.draft === submittedText) {
+          this.replyText = ''
+          this.replyTarget = null
+          if (expandedReply) this.draft = ''
+        }
       }
       promptAction.showToast({ message: AppLanguage.text($r('app.string.ui_reply_sent'), this.languageRevision) })
       // Re-read so the server-assigned pseudonym and floor id appear.
       this.loadToEnd = true
       this.load()
     }).catch((e: Object) => {
-      if (!this.active) return
-      this.isSending = false
-      DiagnosticNavigation.feedback(this.getUIContext(), ForumRepository.describeError(e))
+      if (current()) DiagnosticNavigation.feedback(this.getUIContext(), ForumRepository.describeError(e))
     })
   }
 
@@ -1010,17 +1042,21 @@ export struct ForumDetailView {
   }
 
   private async submitDraft(): Promise<void> {
-    if (this.sheetBusy) return
+    if (!this.active || this.sheetBusy) return
     if (this.composeMode === 'feedback' && (this.summaryFeedbackSent || this.summaryFeedbackPending)) return
     const submittedText: string = this.draft
     const draft: string = submittedText.trim()
     if (!draft && this.composeMode !== 'feedback') { this.sheetError = this.text($r('app.string.detail_content_required')); return }
-    if (this.composeMode === 'reply' && !ForumDetailRules.canReply(this.hole)) return
+    if (this.composeMode === 'reply' && (this.isSending || !ForumDetailRules.canReply(this.hole))) return
     if (this.composeMode === 'edit' && (this.selectedFloor === null || !ForumDetailRules.canEdit(this.selectedFloor, this.admin))) return
     this.sheetBusy = true
     this.sheetError = ''
     const mode: string = this.composeMode
     const submittedHole: number = this.holeId
+    const revision: number = this.threadRevision
+    const session: number = this.forumSessionRevision
+    const currentThread = (): boolean => this.active && submittedHole === this.holeId && revision === this.threadRevision &&
+      session === this.forumSessionRevision
     if (mode === 'feedback') this.summaryFeedbackPending = true
     const floorId: number = this.selectedFloor?.floorId ?? 0
     const targetId: number = this.replyTarget?.floorId ?? 0
@@ -1029,14 +1065,14 @@ export struct ForumDetailView {
       if (mode === 'edit') {
         await this.repo.modifyFloor(floorId, draft)
         const updated = await this.repo.getFloor(floorId)
-        if (this.active) this.replaceFloor(updated)
+        if (currentThread()) this.replaceFloor(updated)
       } else if (mode === 'report') await this.repo.reportFloor(floorId, draft)
       else if (mode === 'feedback') {
         await this.repo.summaryFeedback(submittedHole, 'downvote', draft)
-        if (this.active && submittedHole === this.holeId) { this.summaryFeedbackSent = true; this.summaryFeedbackType = 'downvote' }
-      } else await this.repo.createFloor(this.holeId, ForumDetailRules.replyBody(draft, targetId))
-      if (mode !== 'feedback') AppStorage.setOrCreate<number>('forum_feed_refresh', Date.now())
-      if (!this.active) return
+        if (currentThread()) { this.summaryFeedbackSent = true; this.summaryFeedbackType = 'downvote' }
+      } else await this.postReply(submittedHole, draft, targetId)
+      if (mode !== 'feedback' && session === this.forumSessionRevision) AppStorage.setOrCreate<number>('forum_feed_refresh', Date.now())
+      if (!currentThread()) return
       const current: boolean = generation === this.sheetGeneration && this.showSheet &&
         this.sheetKind === 'compose' && this.composeMode === mode
       const unchanged: boolean = current && this.draft === submittedText &&
@@ -1052,10 +1088,10 @@ export struct ForumDetailView {
         this.loadToEnd = true; this.load()
       }
       promptAction.showToast({ message: this.text($r('app.string.detail_operation_success')) })
-    } catch (e) { if (this.active && generation === this.sheetGeneration) this.sheetError = ForumRepository.describeError(e) }
+    } catch (e) { if (currentThread() && generation === this.sheetGeneration) this.sheetError = ForumRepository.describeError(e) }
     finally {
-      if (this.active && mode === 'feedback' && submittedHole === this.holeId) this.summaryFeedbackPending = false
-      if (this.active && generation === this.sheetGeneration) this.sheetBusy = false
+      if (currentThread() && mode === 'feedback') this.summaryFeedbackPending = false
+      if (currentThread() && generation === this.sheetGeneration) this.sheetBusy = false
     }
   }
 

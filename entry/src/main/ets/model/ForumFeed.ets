@@ -12,7 +12,7 @@ export class ForumFeed {
       return
     }
     const last: ForumHole = raw[raw.length - 1]
-    const next: number = Date.parse(order === 'time_created' ? last.timeCreated : last.timeUpdated || last.timeCreated)
+    const next: number = last.cursorTime(order)
     // A non-advancing cursor must not repeatedly request the same page.
     this.hasMore = raw.length >= pageSize && Number.isFinite(next) && next < this.cursor
     if (Number.isFinite(next)) this.cursor = next

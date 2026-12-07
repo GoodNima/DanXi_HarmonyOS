@@ -17,7 +17,8 @@ export interface PersonInfo {
 interface PersonData {
   academicGroup?: string
   info: PersonInfo | null
-  token: string
+  token?: string
+  authenticated?: boolean
   loginTime: number
 }
 
@@ -25,11 +26,12 @@ export class Person {
   academicGroup: string = 'unknown'
   private info: PersonInfo | null = null
   private token: string = ''
+  private authenticated: boolean = false
   private loginTime: number = 0
 
   constructor(info?: PersonInfo, token?: string) {
     if (info) this.info = info
-    if (token) this.token = token
+    if (token) this.setToken(token)
     this.loginTime = Date.now()
   }
 
@@ -47,11 +49,15 @@ export class Person {
 
   setToken(token: string): void {
     this.token = token
+    this.authenticated = token !== ''
   }
 
   isLoggedIn(): boolean {
-    return this.info !== null && this.token !== ''
+    return this.info !== null && this.authenticated
   }
+
+  /** Account/cache identity with no session cookie in the key. */
+  sessionScope(): string { return this.isLoggedIn() ? String(this.loginTime) : '' }
 
   getDisplayName(): string {
     return this.info?.name ?? '未登录'
@@ -73,7 +79,7 @@ export class Person {
     return JSON.stringify({
       academicGroup: this.academicGroup,
       info: this.info,
-      token: this.token,
+      authenticated: this.authenticated,
       loginTime: this.loginTime,
     } as PersonData)
   }
@@ -82,7 +88,8 @@ export class Person {
     if (typeof json !== 'string' || !json.trim()) return new Person()
     try {
       const data: PersonData = JSON.parse(json) as PersonData
-      const person = new Person(data.info ?? undefined, data.token)
+      const person = new Person(data.info ?? undefined, typeof data.token === 'string' ? data.token : '')
+      if (data.authenticated === true) person.authenticated = true
       person.academicGroup = data.academicGroup === 'undergraduate' || data.academicGroup === 'postgraduate' ? data.academicGroup : 'unknown'
       person.loginTime = data.loginTime ?? 0
       return person
@@ -94,6 +101,7 @@ export class Person {
   logout(): void {
     this.info = null
     this.token = ''
+    this.authenticated = false
     this.loginTime = 0
   }
 }

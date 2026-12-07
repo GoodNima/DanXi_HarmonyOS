@@ -5,6 +5,7 @@ import { ForumRoute } from './ForumRoute'
 import { AppLanguage } from './AppLanguage'
 import { Constant } from './Constant'
 import { ForumRouteContext, ForumRouteHints } from './ForumRouteHints'
+import { CampusSessionPolicy } from './CampusService'
 
 class ForumConnectionState {
   origin: string = ''
@@ -131,8 +132,20 @@ export class ForumNetwork {
     // direct host produces no HTTP response on the affected network. It is
     // not proof of reachability. Explicit SSL/certificate codes remain out
     // of this list; an ambiguous write is still never replayed by send().
-    return error instanceof HttpError && !error.authenticationRecovery && error.isNetworkFailure() &&
-      [0, 2300005, 2300006, 2300007, 2300028, 2300052, 2300055, 2300056, 2300999].includes(error.code)
+    return error instanceof HttpError && error.isTransientTransport()
+  }
+
+  /** Retry completed read failures from an explicit user action. Active requests still coalesce. */
+  retryReadTransport(url: string): void {
+    if (!ForumRoute.proxyUrl(url) || AppStorage.get<boolean>(Constant.KEY_USE_WEBVPN) === false) return
+    this.syncRouteContext()
+    const origin = url.match(/^https:\/\/[^/?#]+/)
+    if (origin === null) return
+    const state = this.connection(origin[0])
+    if (state.reading === null && state.readFailure !== null && ForumNetwork.isConnectionFailure(state.readFailure)) {
+      state.readFailure = null
+    }
+    FduRepository.getInstance().retryWebVpnTransport()
   }
 
   private async send(method: http.RequestMethod, url: string, body: string | undefined,
@@ -269,9 +282,11 @@ export class ForumNetwork {
       proxyFailure = e as HttpError
     }
     guard()
-    // A short first read is not proof of a dead host. If VPN also fails, one
-    // normal-budget direct read can still finish a slow response. Never retry VPN.
-    if (known !== true) {
+    // Keep the rescue for a slow direct response or to avoid an auth prompt.
+    // A completed connect/resolve error followed by a VPN transport failure
+    // does not benefit from an immediate copy with a larger timeout.
+    const directUnavailable: boolean = directFailure?.code === 2300007 || directFailure?.code === 2300006
+    if (known !== true && (!directUnavailable || proxyFailure?.statusCode === -2)) {
       try {
         const response = await this.request(http.RequestMethod.GET, url, undefined, params, headers, timeoutMs, guard)
         guard(); this.rememberRead(state, context, true)
@@ -329,7 +344,7 @@ export class ForumNetwork {
         if (headers) for (const key of Object.keys(headers)) scoped[key] = headers[key]
         scoped['Cookie'] = cookies
         return this.request(method, translated, body, params, scoped, timeoutMs, guard, allowReadRecovery)
-      }, false, undefined, method === http.RequestMethod.GET && allowReadRecovery)
+      }, method === http.RequestMethod.GET && allowReadRecovery ? CampusSessionPolicy.ForumRead : CampusSessionPolicy.SingleAttempt)
   }
 
   private request(method: http.RequestMethod, url: string, body: string | undefined,

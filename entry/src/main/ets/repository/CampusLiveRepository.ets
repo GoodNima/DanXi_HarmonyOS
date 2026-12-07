@@ -1,28 +1,20 @@
 import { BaseRepository } from './BaseRepository'
 import { HttpError, HttpResponse, HttpUtil } from '../util/HttpUtil'
-import { DiningCampusData, DiningOutsideMealTime, DiningSnapshot, DiningTraffic, ElectricityUsage, LibraryVisitors } from '../model/CampusLiveData'
+import { DiningCampusData, DiningOutsideMealTime, DiningSnapshot, DiningTraffic, LibraryVisitors } from '../model/CampusLiveData'
 import { FduAuthPolicy } from '../model/FduAuth'
-import { CampusCookies } from '../common/CampusCookies'
-import { DormHistoryDiagnostics, DormHistoryQuery } from '../model/DormHistoryDiagnostics'
 import { DiningPresentation } from '../common/DiningPresentation'
 import { Constant } from '../common/Constant'
 
-export type DormHistorySessionRecovery = (cookies: string, query: DormHistoryQuery) => Promise<string>
-
 interface LibraryEnvelope { data?: LibraryWire[]; code?: Object; message?: string }
 interface LibraryWire { campusId?: Object; campusName?: Object; inNum?: Object; canInNumb?: Object; libraryOpenTime?: Object }
-interface HistoryEnvelope { data?: Object[][] }
 
 /** Read-only endpoints and field layouts from DanXi 1.5.3+350, commit 551a88c7. */
 export class CampusLiveRepository extends BaseRepository {
   static readonly DINING_URL: string = 'https://my.fudan.edu.cn/simple_list/stqk'
   static readonly LIBRARY_URL: string = 'https://mlibrary.fudan.edu.cn/api/common/h5/getspaceseat'
-  static readonly ELECTRICITY_HISTORY_URL: string = 'https://my.fudan.edu.cn/data_tables/ykt_xszsqyydqk.json'
   static readonly CAMPUSES: string[] = Constant.CAMPUS_NAMES
   // Older university chart triples use their own wire order, independent of UI.
   private static readonly DINING_WIRE_CAMPUSES: string[] = ['邯郸', '枫林', '张江', '江湾']
-  private static historyFlights: Map<string, Promise<ElectricityUsage[]>> = new Map()
-  private static historyRetries: Map<string, number> = new Map()
 
   async dining(cookies: string, campus: string): Promise<DiningTraffic[]> {
     return CampusLiveRepository.parseDining(await this.diningDocument(cookies), campus)
@@ -77,89 +69,9 @@ export class CampusLiveRepository extends BaseRepository {
     return CampusLiveRepository.parseLibrary(response.data)
   }
 
-  async electricityHistory(cookies: string, offset: number = 0, size: number = 30,
-    recoverSession?: DormHistorySessionRecovery): Promise<ElectricityUsage[]> {
-    if (!cookies) throw new HttpError(-2, 0, 'Missing campus session', '')
-    if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(size) || size < 1 || size > 100) {
-      throw new Error('Invalid electricity history range')
-    }
-    const epoch: number = CampusCookies.generation()
-    const key: string = String(epoch) + ':' + cookies + ':' + offset + ':' + size + ':' + String(recoverSession !== undefined)
-    const existing = CampusLiveRepository.historyFlights.get(key)
-    if (existing !== undefined) return existing
-    const task = this.readElectricityHistory(cookies, offset, size, epoch, recoverSession)
-    CampusLiveRepository.historyFlights.set(key, task)
-    try { return await task } finally {
-      if (CampusLiveRepository.historyFlights.get(key) === task) CampusLiveRepository.historyFlights.delete(key)
-    }
-  }
-
-  private async readElectricityHistory(cookies: string, offset: number, size: number, epoch: number,
-    recoverSession?: DormHistorySessionRecovery): Promise<ElectricityUsage[]> {
-    const retryKey: string = String(epoch) + ':' + cookies
-    const diagnosticQuery: number = DormHistoryDiagnostics.begin(epoch)
-    let firstTimeout: string = ''
-    let currentCookies: string = cookies
-    for (let attempt: number = 0; attempt < 2; attempt++) {
-      if (epoch !== CampusCookies.generation()) throw new Error('Campus account changed')
-      try {
-        // This POST only queries a DataTables page; it cannot write or pay.
-        // Dio budgets connect/send/receive separately. Native readTimeout is
-        // CURLOPT_TIMEOUT_MS (the whole transfer), so 5 seconds here would
-        // prematurely consume the response budget during a cold handshake.
-        // Keep the aggregate bound for a cold connection. HttpUtil caps
-        // connect at 5 seconds and now starts the original 5-second response
-        // header deadline after the upload completes; it does not permit that
-        // phase alone to consume the entire 15-second transfer allowance.
-        const response = await this.httpUtil.postMultipart(CampusLiveRepository.ELECTRICITY_HISTORY_URL,
-          { 'draw': '2', 'start': String(offset), 'length': String(size) },
-          { 'Cookie': currentCookies, 'Referer': 'https://my.fudan.edu.cn/' }, 15000,
-          attempt > 0 || Date.now() < (CampusLiveRepository.historyRetries.get(retryKey) ?? 0),
-          { id: diagnosticQuery, attempt: attempt + 1 })
-        if (epoch !== CampusCookies.generation()) throw new Error('Campus account changed')
-        const rows = CampusLiveRepository.parseElectricityHistory(response.data)
-        // A recovered read must not suppress recovery of a later query. Keep
-        // the cooldown only for an unresolved failure, not a repaired session.
-        CampusLiveRepository.historyRetries.delete(retryKey)
-        return rows
-      } catch (error) {
-        if (epoch !== CampusCookies.generation()) throw new Error('Campus account changed')
-        // Keep both attempts' safe, transport-only diagnostics. Showing only
-        // the fresh retry concealed whether the first transfer sent its form.
-        if (attempt > 0 && firstTimeout && error instanceof HttpError && error.statusCode === -1 && error.code === 2300028) {
-          throw new HttpError(error.statusCode, error.code, error.message + '\nPrevious request: ' + firstTimeout, '', error.transportPhase)
-        }
-        if (attempt > 0 || !(error instanceof HttpError) || error.statusCode !== -1 || error.code !== 2300028 ||
-          Date.now() < (CampusLiveRepository.historyRetries.get(retryKey) ?? 0)) throw error as Error
-        firstTimeout = error.message
-        CampusLiveRepository.historyRetries.set(retryKey, Date.now() + 300000)
-        while (CampusLiveRepository.historyRetries.size > 8) {
-          const oldest: string | undefined = CampusLiveRepository.historyRetries.keys().next().value
-          if (oldest !== undefined) CampusLiveRepository.historyRetries.delete(oldest)
-        }
-        if (recoverSession !== undefined && error.transportPhase === 'await-response-headers') {
-          try {
-            currentCookies = await recoverSession(currentCookies, { id: diagnosticQuery, attempt: 1 })
-          } catch (recoveryError) {
-            if (epoch !== CampusCookies.generation()) throw new Error('Campus account changed')
-            // A confirmed login landing needs explicit user verification, not
-            // another POST. Other bounded check failures preserve the existing
-            // single fresh retry and the original query diagnostics.
-            if (recoveryError instanceof HttpError &&
-              (recoveryError.statusCode === -2 || recoveryError.statusCode === 401)) throw recoveryError
-            if (!(recoveryError instanceof HttpError)) throw recoveryError as Error
-          }
-          if (epoch !== CampusCookies.generation()) throw new Error('Campus account changed')
-        }
-      }
-    }
-    throw new Error('Electricity history unavailable')
-  }
-
   static parseDining(body: string, campus: string): DiningTraffic[] {
     if (body.length > 2 * 1024 * 1024) throw new Error('Dining response is too large')
     if (FduAuthPolicy.isLoginDocument(body)) throw new HttpError(-2, 0, '该校园服务需要继续身份验证，请点击继续验证。', '')
-    if (body.includes('仅') && !/<script[\s>]/i.test(body)) throw new DiningOutsideMealTime()
     const scripts: string[] = []
     const scriptPattern: RegExp = /<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi
     let script = scriptPattern.exec(body)
@@ -174,7 +86,10 @@ export class CampusLiveRepository extends BaseRepository {
     const campusIndex: number = CampusLiveRepository.DINING_WIRE_CAMPUSES.indexOf(campus)
     const start: number = named !== undefined ? 0 : campusIndex * 3
     if (campusIndex < 0 || arrays.length < start + 3) {
-      if (body.includes('仅')) throw new DiningOutsideMealTime()
+      const notice = body.replace(/<script\b[\s\S]*?<\/script\s*>/gi, '').replace(/<[^>]*>/g, '').replace(/\s+/g, '')
+      if (campusIndex >= 0 && /仅(?:在|限)?(?:食堂)?(?:供餐|就餐|用餐)(?:时间|时段)(?:内)?(?:开放|提供|可查询|可查看|展示|显示)/.test(notice)) {
+        throw new DiningOutsideMealTime()
+      }
       throw new Error('Dining response is missing campus arrays')
     }
     const names = CampusLiveRepository.scalarArray(arrays[start])
@@ -184,7 +99,8 @@ export class CampusLiveRepository extends BaseRepository {
     const result: DiningTraffic[] = []
     for (let i: number = 0; i < names.length; i++) {
       const count: number = Number(current[i]); const max: number = Number(maximum[i])
-      if (!names[i].trim() || !Number.isInteger(count) || count < 0 || !Number.isInteger(max) || max < 0) {
+      if (!names[i].trim() || !current[i].trim() || !maximum[i].trim() ||
+        !Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(max) || max < 0) {
         throw new Error('Dining response contains invalid traffic values')
       }
       const item = new DiningTraffic(); item.name = names[i].replace(/\\n|\r?\n/g, '-').trim()
@@ -240,30 +156,6 @@ export class CampusLiveRepository extends BaseRepository {
       if (remaining && (!/^\d+$/.test(remaining) || !Number.isSafeInteger(Number(count) + Number(remaining)))) throw new Error('Library response contains invalid remaining capacity')
       if (remaining) { item.remaining = Number(remaining); item.capacity = Number(count) + item.remaining }
       item.openTime = CampusLiveRepository.text(wire.libraryOpenTime); result.push(item)
-    }
-    return result
-  }
-
-  static parseElectricityHistory(body: string): ElectricityUsage[] {
-    if (body.length > 2 * 1024 * 1024) throw new Error('Electricity history response is too large')
-    let parsed: HistoryEnvelope
-    try { parsed = JSON.parse(body) as HistoryEnvelope } catch (e) { throw new Error('Electricity history is not JSON') }
-    if (!parsed || !Array.isArray(parsed.data)) throw new Error('Electricity history is missing data')
-    const result: ElectricityUsage[] = []
-    for (const wire of parsed.data) {
-      if (!Array.isArray(wire) || wire.length < 6) throw new Error('Electricity history fields are incomplete')
-      const item = new ElectricityUsage()
-      if (wire[5] !== null && wire[5] !== undefined && typeof wire[5] !== 'number' && typeof wire[5] !== 'string') {
-        throw new Error('Electricity history contains invalid usage data')
-      }
-      item.dormName = [CampusLiveRepository.text(wire[1]), CampusLiveRepository.text(wire[2]), CampusLiveRepository.text(wire[3])].join('/')
-      item.date = CampusLiveRepository.text(wire[4]); item.amount = CampusLiveRepository.text(wire[5])
-      // The upstream service returns null for days without a meter reading.
-      // Keep that date as unavailable, rather than rejecting every valid row
-      // or inventing a zero consumption reading.
-      if (!/^\d{4}-\d{2}-\d{2}/.test(item.date) ||
-        (item.amount !== '' && !/^(?:\d+\.?\d*|\.\d+)$/.test(item.amount))) throw new Error('Electricity history contains invalid usage data')
-      result.push(item)
     }
     return result
   }

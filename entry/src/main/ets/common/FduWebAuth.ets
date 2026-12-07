@@ -195,6 +195,7 @@ export class FduWebAuth {
       FduWebAuth.cancel(id, '验证页面没有返回登录会话，请重试')
       return
     }
+    CampusCookies.completeBrowserVerification(FduWebAuth.active.challenge.serviceUrl)
     const resolve = FduWebAuth.resolvePending
     FduWebAuth.release()
     if (resolve !== null) resolve(cookies)

@@ -37,6 +37,7 @@ import {
   TagBody,
   parseObject,
   parseObjectArray,
+  requirePageId,
   jsonObject,
   jsonArray,
   jsonNumber,
@@ -471,13 +472,14 @@ export class ForumRepository implements ForumPageRepository {
     this.requireLogin()
     const params: Record<string, string> = { 'offset': new Date(time).toISOString(),
       'size': String(size), 'order': ForumOrder.BY_TIME_CREATED }
-    return ForumHole.listFromJson((await this.network.get(this.base() + '/users/me/holes', params)).data)
+    const response = await this.network.get(this.base() + '/users/me/holes', params)
+    return ForumHole.pageFromJson(response.data, size, ForumOrder.BY_TIME_CREATED)
   }
 
   async getMyReplies(offset: number = 0, size: number = Constant.POST_COUNT_PER_PAGE): Promise<ForumFloor[]> {
     this.requireLogin()
     const params: Record<string, string> = { 'offset': String(offset), 'size': String(size), 'sort': 'desc' }
-    return ForumFloor.listFromJson(parseObjectArray((await this.network.get(this.base() + '/users/me/floors', params)).data))
+    return ForumFloor.pageFromJson((await this.network.get(this.base() + '/users/me/floors', params)).data)
   }
 
   async getPunishments(): Promise<Record<string, Object>[]> {
@@ -494,7 +496,7 @@ export class ForumRepository implements ForumPageRepository {
     params['start_time'] = new Date(startTime).toISOString()
     const response = await this.network.get(this.base() + '/messages', params)
     if (generation !== this.sessionGeneration) throw new Error('茶楼账号已切换，请重试')
-    return parseObjectArray(response.data).map((row: Record<string, Object>) => ForumMessage.fromJson(row))
+    return ForumMessage.pageFromJson(response.data, Constant.POST_COUNT_PER_PAGE)
   }
 
   /** Upstream marks a notification with DELETE + has_read, rather than a guessed PATCH. */
@@ -609,6 +611,8 @@ export class ForumRepository implements ForumPageRepository {
     if (generation === this.sessionGeneration) this.invalidateProfile()
   }
 
+  retryFeedTransport(): void { this.network.retryReadTransport(this.base()) }
+
   /**
    * GET /holes/_homepage — the main feed.
    * `offset` is an ISO-8601 UTC timestamp, not a page number.
@@ -622,7 +626,7 @@ export class ForumRepository implements ForumPageRepository {
       'order': order,
     }
     const response = await this.network.get(this.base() + '/holes/_homepage', params)
-    return ForumHole.listFromJson(response.data)
+    return ForumHole.pageFromJson(response.data, size, order)
   }
 
   /**
@@ -642,7 +646,7 @@ export class ForumRepository implements ForumPageRepository {
     if (divisionId > 0) params['division_id'] = String(divisionId)
     if (tag.length > 0) params['tag'] = tag
     const response = await this.network.get(this.base() + '/holes', params)
-    return ForumHole.listFromJson(response.data)
+    return ForumHole.pageFromJson(response.data, length, order, tag.length > 0)
   }
 
   /** Reuse current-session metadata; stale reads update behind the existing chips. */
@@ -686,7 +690,10 @@ export class ForumRepository implements ForumPageRepository {
     for (const item of parseObjectArray(response.data)) {
       const division = ForumDivision.fromJson(item)
       if (Number.isInteger(division.divisionId) && division.divisionId > 0 && division.name.trim().length > 0 &&
-        !out.some((row: ForumDivision): boolean => row.divisionId === division.divisionId)) out.push(division)
+        !out.some((row: ForumDivision): boolean => row.divisionId === division.divisionId)) {
+        for (const pinned of division.pinned) pinned.requireIdentity()
+        out.push(division)
+      }
     }
     this.divisionCache = this.cloneDivisions(out.slice(0, 64))
     this.divisionsCheckedAt = Date.now()
@@ -702,14 +709,21 @@ export class ForumRepository implements ForumPageRepository {
   async getHole(holeId: number): Promise<ForumHole> {
     this.requireLogin()
     const response = await this.network.get(this.base() + '/holes/' + holeId)
-    return ForumHole.fromJson(parseObject(response.data))
+    const hole = ForumHole.fromJson(parseObject(response.data))
+    hole.requireIdentity()
+    if (hole.holeId !== holeId) throw new Error('Unexpected forum hole identifier')
+    return hole
   }
 
   /** GET /floors/{id} — resolve a quote, matching upstream loadFloorById. */
   async getFloor(floorId: number): Promise<ForumFloor> {
     this.requireLogin()
     const response = await this.network.get(this.base() + '/floors/' + floorId)
-    return ForumFloor.fromJson(parseObject(response.data))
+    const floor = ForumFloor.fromJson(parseObject(response.data))
+    requirePageId(floor.floorId)
+    requirePageId(floor.holeId)
+    if (floor.floorId !== floorId) throw new Error('Unexpected forum floor identifier')
+    return floor
   }
 
   /** GET /holes/{id}/floors — paged floors. No sort parameter exists. */
@@ -717,11 +731,9 @@ export class ForumRepository implements ForumPageRepository {
     this.requireLogin()
     const params: Record<string, string> = { 'offset': String(offset), 'size': String(size) }
     const response = await this.network.get(this.base() + '/holes/' + holeId + '/floors', params)
-    const out: ForumFloor[] = []
-    for (const item of parseObjectArray(response.data)) {
-      out.push(ForumFloor.fromJson(item))
-    }
-    return out
+    const floors = ForumFloor.pageFromJson(response.data)
+    if (floors.some(floor => floor.holeId !== holeId)) throw new Error('Forum floor page contains another thread')
+    return floors
   }
 
   /** GET /tags. */
@@ -743,10 +755,10 @@ export class ForumRepository implements ForumPageRepository {
 
   /**
    * GET /floors/search.
-   * Unlike the list endpoints, the date bounds here are integer EPOCH SECONDS.
+   * The exclusive beforeDateMs becomes the latest whole second the API can include.
    */
   async searchFloors(keyword: string, offset: number = 0, size: number = Constant.POST_COUNT_PER_PAGE,
-    accurate: boolean = false): Promise<ForumFloor[]> {
+    accurate: boolean = false, beforeDateMs: number = 0): Promise<ForumFloor[]> {
     this.requireLogin()
     const params: Record<string, string> = {
       'offset': String(offset),
@@ -754,12 +766,9 @@ export class ForumRepository implements ForumPageRepository {
       'size': String(size),
       'accurate': accurate ? 'true' : 'false',
     }
+    if (beforeDateMs > 0) params['end_time'] = String(Math.floor((beforeDateMs - 1) / 1000))
     const response = await this.network.get(this.base() + '/floors/search', params)
-    const out: ForumFloor[] = []
-    for (const item of parseObjectArray(response.data)) {
-      out.push(ForumFloor.fromJson(item))
-    }
-    return out
+    return ForumFloor.pageFromJson(response.data)
   }
 
   // ──────────────────────────────── writes ────────────────────────────────
@@ -821,7 +830,9 @@ export class ForumRepository implements ForumPageRepository {
   async likeFloor(floorId: number, like: number): Promise<ForumFloor> {
     this.requireLogin()
     const response = await this.network.post(this.base() + '/floors/' + floorId + '/like/' + like)
-    return ForumFloor.fromJson(parseObject(response.data))
+    const floor = ForumFloor.fromJson(parseObject(response.data))
+    if (floor.floorId !== floorId) throw new Error('Unexpected forum floor identifier')
+    return floor
   }
 
   /** PATCH /holes/{id} with no body — the upstream view-count bump. */
@@ -919,17 +930,17 @@ export class ForumRepository implements ForumPageRepository {
   /**
    * Favourites and subscriptions are the only endpoints that wrap their id list
    * one level deeper than everything else: the payload is `{"data": [1,2,3]}`
-   * rather than a bare array (forum_repository.dart:744, 763). Non-numeric
-   * members are dropped instead of becoming NaN.
+   * (forum_repository.dart:744, 763). Only a valid empty array clears membership.
    */
   private static idListFromEnvelope(data: string): number[] {
     const envelope = parseObject(data)
     const inner: Object | undefined = envelope['data']
+    if (!Array.isArray(inner)) throw new Error('Invalid forum membership ID list')
     const out: number[] = []
-    if (Array.isArray(inner)) {
-      for (const item of inner as Object[]) {
-        if (typeof item === 'number') out.push(item as number)
-      }
+    for (const item of inner as Object[]) {
+      if (typeof item !== 'number') throw new Error('Invalid forum membership ID')
+      requirePageId(item)
+      out.push(item)
     }
     return out
   }
@@ -944,17 +955,28 @@ export class ForumRepository implements ForumPageRepository {
 
   /** iOS FavoritePage reads this ordered response, independently of feed sorting. */
   async getFavoriteHoles(): Promise<ForumHole[]> {
+    return this.getCollectionHoles('/user/favorites')
+  }
+
+  /** Flutter and iOS read this list directly; its response order is retained. */
+  async getSubscribedHoles(): Promise<ForumHole[]> {
+    return this.getCollectionHoles('/users/subscriptions')
+  }
+
+  private async getCollectionHoles(path: string): Promise<ForumHole[]> {
     this.requireLogin()
-    const response = await this.network.get(this.base() + '/user/favorites')
-    const values = JSON.parse(response.data) as Record<string, Object>[]
-    if (!Array.isArray(values)) throw new Error('Favorite holes response is invalid')
+    const response = await this.network.get(this.base() + path)
     const known: Set<number> = new Set<number>()
-    return values.map((row: Record<string, Object>): ForumHole => ForumHole.fromJson(row))
-      .filter((hole: ForumHole): boolean => {
-        if (hole.holeId <= 0 || known.has(hole.holeId)) return false
+    const holes: ForumHole[] = []
+    for (const row of parseObjectArray(response.data, true)) {
+      const hole = ForumHole.fromJson(row)
+      hole.requireIdentity()
+      if (!known.has(hole.holeId)) {
         known.add(hole.holeId)
-        return true
-      })
+        holes.push(hole)
+      }
+    }
+    return holes
   }
 
   /** GET /users/subscriptions?plain=true — the subscribed hole ids. */

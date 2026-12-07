@@ -193,19 +193,7 @@ export class ZlappRepository extends BaseRepository {
       fields,
       this.sessionHeaders()
     )
-    const schedules: BusSchedule[] = ZlappRepository.parseBusSchedules(response.data)
-    if (schedules.length === 0) {
-      // A 200 that decodes to nothing means the payload changed shape or the
-      // session lapsed and we got a login page. Rendering that as "no buses
-      // today" would be a lie, so it is an error.
-      throw new HttpError(
-        response.code,
-        0,
-        '校车时刻未能解析（可能是会话已失效或接口结构变化）。',
-        response.data
-      )
-    }
-    return schedules
+    return ZlappRepository.parseBusSchedules(response.data)
   }
 
   /**
@@ -238,7 +226,7 @@ export class ZlappRepository extends BaseRepository {
         if (version !== this.electricityVersion || cookie !== this.campusCookies ||
           !(error instanceof HttpError) || error.statusCode !== -1 || error.code !== 2300060 || Date.now() >= deadline) throw error as Error
         // One read-only retry with ordinary TLS validation, bounded by the
-        // original deadline. It does not renew login or call usage history.
+        // original deadline. It does not renew login.
         return this.httpUtil.get(ZlappRepository.DORM_URL, undefined, headers, deadline - Date.now(), true)
       })
       .then((response: HttpResponse): ElectricityInfo => {
@@ -249,11 +237,18 @@ export class ZlappRepository extends BaseRepository {
         }
         return result
       }).catch((error: Object): ElectricityInfo => {
-        if (version === this.electricityVersion && cookie === this.campusCookies && error instanceof HttpError &&
-          (error.statusCode === -1 || error.statusCode >= 500 || error instanceof ZlappDataFormatError)) {
-          this.electricityFailure = error; this.electricityFailureCookie = cookie; this.electricityRetryAt = Date.now() + 30000
+        let failure: Object = error
+        if (error instanceof HttpError && error.statusCode === -1 && error.code === 2300028 && !error.authenticationRecovery) {
+          const progress: string = error.transportPhase === 'response-body' ?
+            '已收到响应头，正文未能及时读完' : '连接或等待服务响应未完成'
+          failure = new HttpError(-1, 2300028, '寝室电费余额读取超时（' + progress + '；code 2300028），请稍后重新加载。',
+            '', 'dorm-balance', false, error.diagnostics)
         }
-        throw error as Error
+        if (version === this.electricityVersion && cookie === this.campusCookies && failure instanceof HttpError &&
+          (failure.statusCode === -1 || failure.statusCode >= 500 || failure instanceof ZlappDataFormatError)) {
+          this.electricityFailure = failure; this.electricityFailureCookie = cookie; this.electricityRetryAt = Date.now() + 30000
+        }
+        throw failure as Error
       })
     this.electricityFlight = task
     this.electricityFlightCookie = cookie
@@ -284,14 +279,14 @@ export class ZlappRepository extends BaseRepository {
     } catch (e) {
       throw new ZlappDataFormatError('校车时刻暂时无法读取，服务返回了非 JSON 内容。', body)
     }
-    const out: BusSchedule[] = []
-    if (!envelope || !envelope.d || !envelope.d.data) {
-      return out
+    const routes: BusRoute[] | undefined = envelope?.d?.data
+    if (!Array.isArray(routes)) {
+      throw new HttpError(200, 0, '校车时刻缺少有效的 data 列表，接口结构可能已变化。', body)
     }
-    const routes: BusRoute[] = envelope.d.data
+    const out: BusSchedule[] = []
     for (const route of routes) {
-      const items: BusItem[] | undefined = route.lists
-      if (!items) {
+      const items: BusItem[] | undefined = route?.lists
+      if (!Array.isArray(items)) {
         // Upstream skips a route whose `lists` is not a list rather than failing.
         continue
       }
@@ -342,10 +337,10 @@ export class ZlappRepository extends BaseRepository {
     } catch (e) {
       throw new ZlappDataFormatError('宿舍电费暂时无法读取，服务返回了非 JSON 内容。', body)
     }
-    if (!envelope || !envelope.d) {
-      throw new HttpError(200, 0, '宿舍电费响应缺少 d 字段，接口结构可能已变化。', body)
+    const data: DormData | undefined = envelope?.d
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new HttpError(200, 0, '宿舍电费响应缺少有效的 d 对象，接口结构可能已变化。', body)
     }
-    const data: DormData = envelope.d
     const dormName: string =
       ZlappRepository.textOf(data.xq) +
       ZlappRepository.textOf(data.ssmc) +

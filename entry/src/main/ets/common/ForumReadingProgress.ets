@@ -39,6 +39,9 @@ export class ForumReadingProgress {
     if (ForumReadingProgress.ready === undefined) {
       ForumReadingProgress.ready = PreferencesUtil.getInstance().getString(ForumReadingProgress.KEY, '[]').then((value: string) => {
         ForumReadingProgress.rows = ForumReadingProgress.parse(value)
+      }).catch((error: Error) => {
+        ForumReadingProgress.ready = undefined
+        throw error
       })
     }
     return ForumReadingProgress.ready

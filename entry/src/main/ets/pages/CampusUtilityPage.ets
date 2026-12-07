@@ -33,7 +33,6 @@ import { getSymbolIcon } from '../common/DanXiIcons'
 import { ForumContentView } from '../components/ForumContentView'
 import { ForumListSource } from '../common/ForumListSource'
 import { CourseReviewSummaryLoader } from '../common/CourseReviewSummaryLoader'
-import { CourseReviewRepository } from '../repository/CourseReviewRepository'
 import { CourseReviewSummary } from '../model/CourseReview'
 import { CourseReviewSummaryState } from '../model/CourseReviewSummaryState'
 import { CourseReviewSummaryView } from '../components/CourseReviewSummaryView'
@@ -86,7 +85,7 @@ export struct CampusUtilityPage {
   private catalogPending: boolean = false
   private catalogScrolling: boolean = false
   private summaryLoader: CourseReviewSummaryLoader = new CourseReviewSummaryLoader(
-    (id: number) => this.source.summary(id),
+    (id: number, expectedCount?: number) => this.source.summary(id, expectedCount),
     (id: number, value: CourseReviewSummary) => { this.publishSummary(id, value) })
   @State private moreError: string = ''
   private reviewVotes: Map<number, ReviewVoteState> = new Map()
@@ -138,14 +137,17 @@ export struct CampusUtilityPage {
     this.mounted = true
     this.routeVisible = true; this.active = this.foreground
     if (CampusUtilities.supported(this.initialFeature)) this.feature = this.initialFeature
-    if (this.feature === 'evaluation' && this.source instanceof DefaultCampusUtilityPageSource) {
-      this.catalogUnsubscribe = CourseReviewRepository.subscribeCatalog(() => {
-        this.catalogPending = true; this.applyCatalogUpdate()
-      })
+    else if (!this.mainTab) {
+      const params = router.getParams() as CampusUtilityParams
+      if (params !== undefined && CampusUtilities.supported(params.feature)) this.feature = params.feature
+    }
+    if (this.feature === 'evaluation' && this.catalogUnsubscribe === null) {
+      this.catalogUnsubscribe = this.source.subscribeCatalog?.(() => {
+        this.catalogPending = true
+        this.applyCatalogUpdate()
+      }) ?? null
     }
     if (this.mainTab) { this.active = false; this.activate(); return }
-    const params = router.getParams() as CampusUtilityParams
-    if (!CampusUtilities.supported(this.initialFeature) && params !== undefined && CampusUtilities.supported(params.feature)) this.feature = params.feature
     if (this.feature === 'sports' && this.source instanceof DefaultCampusUtilityPageSource) {
       router.replaceUrl({ url: 'pages/ReservationPage' }); return
     }
@@ -179,8 +181,8 @@ export struct CampusUtilityPage {
     if (this.verifying) return
     if (this.boundScope !== this.source.scope(this.feature)) { this.accountChanged(); return }
     this.liveSearch.resume()
-    this.loadSummaries()
     this.applyCatalogUpdate()
+    this.loadSummaries()
     // A service verification route may return before its original read settles.
     // Keep that read alive rather than opening a second verification request.
     if (this.readFlight !== null) return
@@ -215,8 +217,8 @@ export struct CampusUtilityPage {
     if (entered) this.focusReviewList()
     if (this.boundScope !== this.source.scope(this.feature)) { this.accountChanged(); return }
     this.liveSearch.resume()
-    this.loadSummaries()
     this.applyCatalogUpdate()
+    this.loadSummaries()
     if (this.readFlight !== null || this.verifying) return
     if (this.needsRead || (!this.loaded && !this.error)) this.reload(false)
   }
@@ -248,14 +250,15 @@ export struct CampusUtilityPage {
   }
   private applyCatalogUpdate(): void {
     if (!this.catalogPending || !this.active || !this.mounted || this.feature !== 'evaluation' ||
-      !(this.source instanceof DefaultCampusUtilityPageSource) || this.boundScope !== this.source.scope(this.feature) ||
+      this.boundScope !== this.source.scope(this.feature) ||
       !this.loaded || this.searchKeyword || this.group !== null || this.readPending || this.loading || this.loadingMore ||
       this.navigationLoading || this.catalogScrolling) return
-    const result = CourseReviewRepository.cachedCatalogPages(this.page)
+    const result = this.source.cachedCatalogPages?.(this.page) ?? null
     if (result === null) return
     this.catalogPending = false
     // Update data in the existing lazy list. Do not restart the page's loading
     // transition or replace rows while a gesture/retained detail is active.
+    this.summaryLoader.reset()
     this.groups = result.items
     this.page = Math.max(1, Math.ceil(result.items.length / result.pageSize))
     this.more = result.items.length >= result.page * result.pageSize
@@ -272,7 +275,7 @@ export struct CampusUtilityPage {
     return state
   }
   private loadSummaries(): void {
-    if (this.active && this.feature === 'evaluation' && this.group === null) {
+    if (this.active && this.feature === 'evaluation' && this.group === null && !this.readPending) {
       this.summaryLoader.update(this.groups, this.summaryFirst, this.summaryLast, this.source.scope(this.feature))
     } else this.summaryLoader.pause()
   }
@@ -356,7 +359,12 @@ export struct CampusUtilityPage {
         } else {
           const result = await this.source.search(this.searchKeyword, 1, force)
           for (const row of result.items) if (!row.summary.ready && !row.summary.error) row.summary = CourseReviewSummary.from(row)
-          if (this.current(version, scope)) await this.revealLoaded(() => { this.groups = result.items; this.page = 1; this.more = result.items.length >= result.pageSize }, version, scope)
+          if (this.current(version, scope)) await this.revealLoaded(() => {
+            // A manual directory refresh awaits the same background request.
+            if (force && !this.searchKeyword) this.catalogPending = false
+            this.groups = result.items; this.page = 1
+            this.more = result.items.length > 0 && result.items.length >= result.pageSize
+          }, version, scope)
         }
       } else {
         const result = await this.source.load(this.feature, force)
@@ -384,6 +392,7 @@ export struct CampusUtilityPage {
         version === this.generation && scope === this.source.scope(this.feature))) {
         this.loading = false; this.refreshing = false; this.navigationLoading = false; this.readPending = false
         this.applyCatalogUpdate()
+        this.loadSummaries()
       }
     }
   }
@@ -417,8 +426,14 @@ export struct CampusUtilityPage {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext
       const host = await window.getLastWindow(context)
       if (lease !== this.brightnessRevision || !this.current(version, scope) || !this.snapshot.code.value) return
-      this.previousBrightness = host.getWindowProperties().brightness
-      this.brightWindow = host
+      if (host !== this.brightWindow) {
+        if (this.brightWindow !== null) {
+          await this.releaseBrightness()
+          if (lease !== this.brightnessRevision || !this.current(version, scope) || !this.snapshot.code.value) return
+        }
+        this.previousBrightness = host.getWindowProperties().brightness
+        this.brightWindow = host
+      }
       await host.setWindowBrightness(1)
       // Hide/refresh enqueues the restoration behind this exact lease. Never
       // restore a newer window lease from an older asynchronous completion.
@@ -428,12 +443,15 @@ export struct CampusUtilityPage {
   }
   private restoreBrightness(): void {
     this.brightnessRevision++
-    const task = this.brightnessQueue.catch(() => {}).then(async () => {
-      const host = this.brightWindow; const previous = this.previousBrightness
-      this.brightWindow = null; this.previousBrightness = -1
-      if (host !== null) await host.setWindowBrightness(previous)
-    })
+    const task = this.brightnessQueue.catch(() => {}).then(() => this.releaseBrightness())
     this.brightnessQueue = task.catch(() => {})
+  }
+  private async releaseBrightness(): Promise<void> {
+    const host = this.brightWindow
+    if (host === null) return
+    await host.setWindowBrightness(this.previousBrightness)
+    this.brightWindow = null
+    this.previousBrightness = -1
   }
   private search(): void {
     const keyword: string = this.query.trim()
@@ -453,6 +471,10 @@ export struct CampusUtilityPage {
     try {
       const result = await this.source.search(this.searchKeyword, page)
       if (!this.current(version, scope)) return
+      if (result.items.length === 0) {
+        this.more = false
+        return
+      }
       for (const row of result.items) if (!row.summary.ready && !row.summary.error) row.summary = CourseReviewSummary.from(row)
       const ids = new Set<number>(this.groups.map(group => group.id))
       // iOS preserves the search endpoint's order. Deduplicate overlapping
@@ -493,8 +515,8 @@ export struct CampusUtilityPage {
       // Returning reveals the retained list, not another random/search request.
       this.generation++; this.group = null; this.teacher = ''; this.term = ''
       this.loading = false; this.loadingMore = false; this.navigationLoading = false; this.readPending = false; this.error = ''
-      this.loadSummaries()
       this.applyCatalogUpdate()
+      this.loadSummaries()
     }, this.listReturnOffset)
     else if (!this.mainTab) router.back()
   }
@@ -948,7 +970,7 @@ export struct CampusUtilityPage {
       .onScrollStart(() => { this.catalogScrolling = true; this.summaryLoader.setScrolling(true) })
       .onScrollStop(() => {
         this.catalogScrolling = false; this.summaryLoader.setScrolling(false)
-        this.loadSummaries(); this.applyCatalogUpdate()
+        this.applyCatalogUpdate(); this.loadSummaries()
       })
   }
   @Builder

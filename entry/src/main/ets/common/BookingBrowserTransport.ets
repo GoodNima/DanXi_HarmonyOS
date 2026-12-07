@@ -13,6 +13,7 @@ export class BookingBrowserTransport {
   static owner(): string { return AppState.getPerson().getStudentId() + '/' + CampusCookies.generation() + '/' + AppState.isLoggedIn() }
   static bind(reader: BookingBrowserRead): number { BookingBrowserTransport.reader = reader; return ++BookingBrowserTransport.lease }
   static unbind(lease: number): void { if (lease === BookingBrowserTransport.lease) { BookingBrowserTransport.reader = undefined; BookingBrowserTransport.lease++ } }
+  static invalidateReads(): void { BookingBrowserTransport.flights.clear() }
   static allowed(url: string): boolean {
     return /^https:\/\/booking\.fudan\.edu\.cn\/reservation\/(?:api\/topic\/resource-list|site\/resource\/(?:detail|calendar|reserve-info)|site\/user\/detail-mobile|site\/appointment\/appointment-list)(?:\?|$)/.test(url)
   }

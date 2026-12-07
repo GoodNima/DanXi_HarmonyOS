@@ -15,10 +15,7 @@ import { Constant } from '../common/Constant'
 import { Person } from '../model/Person'
 import { CampusCookies } from '../common/CampusCookies'
 import { FduAuthPolicy } from '../model/FduAuth'
-import { DormHistoryDiagnostics, DormHistoryQuery, DormHistoryTransfer } from '../model/DormHistoryDiagnostics'
 import { RequestDiagnostics } from '../model/RequestDiagnostics'
-import { DormHistoryReceiveDeadline } from './DormHistoryReceiveDeadline'
-import { DormRequestPolicy } from '../model/DormRequestPolicy'
 import { CampusSsoRedirect } from './CampusSsoRedirect'
 
 /** Successful HTTP response body. */
@@ -42,7 +39,6 @@ export interface CampusSsoReadOptions {
   timeoutMs: number
   freshConnection: boolean
   fallbackCookies: string
-  historyQuery?: DormHistoryQuery
 }
 
 /** Shape of the backend's JSON error payload, when it sends one. */
@@ -84,6 +80,12 @@ export class HttpError extends Error {
   /** No completed HTTP response. The peer may already have received a body. */
   isNetworkFailure(): boolean {
     return this.statusCode === -1
+  }
+
+  /** Transport errors that may recover on a later read. Each caller owns retries. */
+  isTransientTransport(): boolean {
+    return this.isNetworkFailure() && !this.authenticationRecovery &&
+      [0, 2300005, 2300006, 2300007, 2300028, 2300052, 2300055, 2300056, 2300999].includes(this.code)
   }
 }
 
@@ -238,7 +240,6 @@ class HttpTransferTrace {
 }
 
 export class HttpUtil {
-  private static activePortalReads: number = 0
   static requiresCampusLogin(url: string, hops: Record<string, string>[]): boolean {
     if (!FduAuthPolicy.isCampusUrl(url) || FduAuthPolicy.isIdUrl(url)) return false
     let finalUrl = url
@@ -425,8 +426,10 @@ export class HttpUtil {
     return this.send(http.RequestMethod.GET, fullUrl, undefined, headers, allowRetry, timeoutMs, freshConnection)
   }
 
-  async post(url: string, body?: string, headers?: Record<string, string>, timeoutMs: number = 15000): Promise<HttpResponse> {
-    return this.request(http.RequestMethod.POST, url, body, headers, timeoutMs)
+  /** A dispatch callback runs after local request preparation. It is for a single-attempt POST. */
+  async post(url: string, body?: string, headers?: Record<string, string>, timeoutMs: number = 15000,
+    beforeDispatch?: () => void): Promise<HttpResponse> {
+    return this.send(http.RequestMethod.POST, url, body, headers, beforeDispatch === undefined, timeoutMs, false, beforeDispatch)
   }
 
   async put(url: string, body?: string, headers?: Record<string, string>): Promise<HttpResponse> {
@@ -462,9 +465,9 @@ export class HttpUtil {
    * transport failure, so "the network is down" stays distinguishable from
    * "the server stopped redirecting".
    */
-  async hop(url: string, headers?: Record<string, string>): Promise<HttpResponse> {
+  async hop(url: string, headers?: Record<string, string>, timeoutMs: number = 15000): Promise<HttpResponse> {
     const httpRequest = http.createHttp()
-    const trace = new HttpTransferTrace(httpRequest, 15000)
+    const trace = new HttpTransferTrace(httpRequest, timeoutMs)
     const diagnosticEpoch: number = CampusCookies.generation()
     const diagnosticStarted: number = Date.now()
     let diagnosticStatus: number = 0
@@ -502,8 +505,8 @@ export class HttpUtil {
         method: http.RequestMethod.GET,
         header: merged,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 15000,
-        readTimeout: 15000,
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
         // A cached redirect can pair a spent login context with a newer Cookie.
         usingCache: false,
         // Follow the chain to its end: the hops are captured above, so stopping
@@ -561,8 +564,8 @@ export class HttpUtil {
     }
     if (options?.fallbackCookies) headers['Cookie'] = options.fallbackCookies
     return this.sendCampus(http.RequestMethod.GET, url, undefined, headers, false,
-      options?.timeoutMs ?? (DormRequestPolicy.isDorm(url) ? DormRequestPolicy.WAIT_MS : 15000),
-      true, options?.freshConnection ?? false, options?.historyQuery)
+      options?.timeoutMs ?? 15000,
+      true, options?.freshConnection ?? false)
   }
 
   /** One-use authentication result, not a business POST. Only the observed
@@ -580,7 +583,7 @@ export class HttpUtil {
       'User-Agent': HttpUtil.BROWSER_UA
     }
     return this.sendCampus(http.RequestMethod.POST, url, parts.join('&'), headers, false,
-      options?.timeoutMs ?? 15000, true, options?.freshConnection ?? false, options?.historyQuery)
+      options?.timeoutMs ?? 15000, true, options?.freshConnection ?? false)
   }
 
   private static isWorkflowAuthResult(url: string): boolean {
@@ -667,8 +670,7 @@ export class HttpUtil {
     fields: Record<string, string>,
     headers?: Record<string, string>,
     timeoutMs: number = 15000,
-    freshConnection: boolean = false,
-    historyQuery?: DormHistoryQuery
+    freshConnection: boolean = false
   ): Promise<HttpResponse> {
     const boundary: string = '----DanxiFormBoundaryNq3Kx8Tb1VwZa'
     const merged: Record<string, string> = {
@@ -683,7 +685,7 @@ export class HttpUtil {
       }
     }
     const body: string = HttpUtil.buildMultipartBody(boundary, fields)
-    return this.send(http.RequestMethod.POST, url, body, merged, false, timeoutMs, freshConnection, historyQuery)
+    return this.send(http.RequestMethod.POST, url, body, merged, false, timeoutMs, freshConnection)
   }
 
   /**
@@ -725,10 +727,10 @@ export class HttpUtil {
     allowRetry: boolean,
     timeoutMs: number = 15000,
     freshConnection: boolean = false,
-    historyQuery?: DormHistoryQuery
+    beforeDispatch?: () => void
   ): Promise<HttpResponse> {
     if (FduAuthPolicy.isCampusUrl(url) && !FduAuthPolicy.isIdUrl(url)) {
-      return this.sendCampus(method, url, body, extraHeaders, allowRetry, timeoutMs, false, freshConnection, historyQuery)
+      return this.sendCampus(method, url, body, extraHeaders, allowRetry, timeoutMs, false, freshConnection, beforeDispatch)
     }
     const httpRequest = http.createHttp()
     const headers = this.buildHeaders(url, extraHeaders)
@@ -779,6 +781,8 @@ export class HttpUtil {
 
       const applied = NetworkProxy.apply(options)
       trace.applied(applied)
+      beforeDispatch?.()
+      const cookieOrder = CampusCookies.responseOrder()
       const result = await httpRequest.request(url, applied)
       trace.complete(result)
       diagnosticStatus = result.responseCode
@@ -792,7 +796,7 @@ export class HttpUtil {
 
       const responseData: string = typeof result.result === 'string' ? result.result as string : ''
       const status: number = result.responseCode
-      await CampusCookies.absorb(url, hops.length > 0 ? hops : [responseHeaders], cookieEpoch)
+      await CampusCookies.absorb(url, hops.length > 0 ? hops : [responseHeaders], cookieEpoch, cookieOrder)
       if (status >= 200 && status < 300 && (HttpUtil.requiresCampusLogin(url, hops) ||
         (FduAuthPolicy.isCampusUrl(url) && !FduAuthPolicy.isIdUrl(url) &&
           FduAuthPolicy.isLoginDocument(responseData)))) {
@@ -863,9 +867,10 @@ export class HttpUtil {
    * request's Cookie header before our final-response callback can rotate it. */
   private async sendCampus(method: http.RequestMethod, startUrl: string, body: string | undefined,
     extraHeaders: Record<string, string> | undefined, allowRetry: boolean, timeoutMs: number,
-    allowSso: boolean = false, freshConnection: boolean = false, historyQuery?: DormHistoryQuery): Promise<HttpResponse> {
+    allowSso: boolean = false, freshConnection: boolean = false, beforeDispatch?: () => void): Promise<HttpResponse> {
     const epoch = CampusCookies.generation()
-    const deadline = Date.now() + timeoutMs
+    const startedAt: number = Date.now()
+    const deadline = startedAt + timeoutMs
     const tokenScope: number = this.tokenScope(startUrl)
     let tokenOwned: boolean = false
     let url = startUrl
@@ -908,39 +913,19 @@ export class HttpUtil {
       const request = http.createHttp()
       const trace = new HttpTransferTrace(request, remaining)
       let failure: HttpError | null = null
+      let transferFinished: boolean = false
       const received: Record<string, string>[] = []
-      let sentBytes: number = 0
-      let sendElapsedMs: number = 0
-      let firstSendElapsedMs: number = 0
-      let uploadBytes: number = 0
-      const historyRead: boolean = startUrl.split(/[?#]/)[0] ===
-        'https://my.fudan.edu.cn/data_tables/ykt_xszsqyydqk.json' || historyQuery?.stage === 'portal-session'
-      const portalRead: boolean = FduAuthPolicy.origin(url) === 'https://my.fudan.edu.cn'
-      const transfer = new DormHistoryTransfer()
-      const receiveDeadline: DormHistoryReceiveDeadline | null = historyRead && currentMethod === http.RequestMethod.POST ?
-        new DormHistoryReceiveDeadline(remaining) : null
-      transfer.query = historyQuery?.id ?? 0; transfer.attempt = historyQuery?.attempt ?? 0
-      transfer.stage = historyQuery?.stage ?? 'query'
-      transfer.startedAt = deadline - timeoutMs; transfer.budgetMs = timeoutMs; transfer.fresh = freshConnection
-      transfer.peersAtStart = HttpUtil.activePortalReads
-      if (portalRead) HttpUtil.activePortalReads++
-      if (historyRead) request.on('dataSendProgress', (progress: http.DataSendProgressInfo) => {
-        if (progress && progress.sendSize > sentBytes) {
-          if (sentBytes === 0) firstSendElapsedMs = Math.max(0, Date.now() - transfer.startedAt)
-          sentBytes = progress.sendSize
-          uploadBytes = progress.totalSize
-          sendElapsedMs = Math.max(0, Date.now() - transfer.startedAt)
-          receiveDeadline?.upload(sentBytes, uploadBytes)
-        }
-      })
       request.on('headersReceive', (raw: Object) => {
+        if (transferFinished) return
         trace.headers()
         const source = raw as Record<string, string>
         const row: Record<string, string> = {}
         for (const key of Object.keys(source)) row[key.toLowerCase()] = String(source[key])
         received.push(row)
-        receiveDeadline?.headers()
       })
+      let diagnosticStatus: number = 0
+      const cookieOrder = CampusCookies.responseOrder()
+      let diagnosticCode: number = 0
       let status: number = 0
       let responseData = ''
       let responseHeaders: Record<string, string> = {}
@@ -967,45 +952,26 @@ export class HttpUtil {
           options.connectTimeout = remaining
         }
         if (currentBody !== undefined && currentBody.length > 0) options.extraData = currentBody
-        // API 26 keeps idle connections for 118 seconds by default. Only this
-        // read-only history retry bypasses the connection that stalled.
-        if (historyRead) {
-          options.reuseConnections = !freshConnection
-          options.inactivityMs = 5000
-        }
-        if (DormRequestPolicy.isDorm(startUrl)) options.reuseConnections = !freshConnection
         if (freshConnection || !allowRetry ||
           (method !== http.RequestMethod.GET && method !== http.RequestMethod.HEAD)) options.reuseConnections = false
         try {
           const applied = NetworkProxy.apply(options)
           trace.applied(applied)
-          const operation: Promise<http.HttpResponse> = request.request(url, applied)
-          const result: http.HttpResponse = receiveDeadline === null ? await operation :
-            await Promise.race([operation, receiveDeadline.promise])
+          if (step === 0) beforeDispatch?.()
+          const result = await request.request(url, applied)
           trace.complete(result)
           status = result.responseCode
-          transfer.status = status
-          const timing = result.performanceTiming
-          if (historyRead && timing) {
-            transfer.timingKnown = true
-            transfer.dnsMs = timing.dnsTiming; transfer.tcpMs = timing.tcpTiming
-            transfer.tlsMs = timing.tlsTiming; transfer.firstReceiveMs = timing.firstReceiveTiming
-          }
-          const connection = result.connectionExtraInfo
-          if (historyRead && connection) {
-            transfer.connectionKnown = true
-            transfer.reused = connection.isReusedConnection; transfer.proxied = connection.isProxyConnection
-          }
+          diagnosticStatus = status
           responseData = typeof result.result === 'string' ? result.result as string : ''
           if (result.header) {
             for (const key of Object.keys(result.header)) responseHeaders[key.toLowerCase()] = String(result.header[key])
           }
         } catch (error) {
-          transfer.status = -1
-          transfer.code = thrownCode(error as Object)
+          diagnosticStatus = -1
+          diagnosticCode = thrownCode(error as Object)
           // API 23+ reports a disabled redirect as 2300047, but the official
           // headersReceive event already supplied its Location and Set-Cookie.
-          if (thrownCode(error as Object) !== 2300047 || received.length === 0 ||
+          if (diagnosticCode !== 2300047 || received.length === 0 ||
             !received[received.length - 1]['location']) throw error as Error
           redirectError = true
           responseHeaders = received[received.length - 1]
@@ -1014,63 +980,20 @@ export class HttpUtil {
         }
       } catch (error) {
         if (error instanceof HttpError) { failure = error; throw error }
-        if (historyRead && thrownCode(error as Object) === 2300028) {
-          // A partial response may already rotate the session. Preserve those
-          // scoped cookies before the next read, even when its body times out.
-          if (received.length > 0) await CampusCookies.absorb(url, received, epoch)
-          const elapsed: number = Math.max(0, Date.now() - transfer.startedAt)
-          const sendCompleted: boolean = uploadBytes > 0 && sentBytes >= uploadBytes
-          const phase: string = received.length > 0 ? 'response-body' : sendCompleted ? 'await-response-headers' : 'connect-or-response'
-          console.info('[DormHistoryTransport] phase=' + phase + ' fresh=' + String(freshConnection) +
-            ' elapsedMs=' + String(elapsed) + ' totalBudgetMs=' + String(timeoutMs) +
-            ' sentBytes=' + String(sentBytes) + ' sendElapsedMs=' + String(sendElapsedMs))
-          failure = new HttpError(-1, 2300028, '用电记录读取超时，请稍后重新加载。' +
-            ' Operation timeout (code 2300028; phase=' + phase + '; fresh=' + String(freshConnection) +
-            '; elapsedMs=' + String(elapsed) + '; totalBudgetMs=' + String(timeoutMs) +
-            '; sentBytes=' + String(sentBytes) + '; sendElapsedMs=' + String(sendElapsedMs) +
-            '; uploadBytes=' + String(uploadBytes) + '; sendCompleted=' + String(sendCompleted) +
-            '; firstSendElapsedMs=' + String(firstSendElapsedMs) + '; receiveBudgetMs=' + String(receiveDeadline?.budgetMs ?? 0) +
-            '; timeoutSource=' + (receiveDeadline?.expired ? 'receive-deadline' : 'native') + ')', '', phase)
-          throw failure
-        }
-        if (thrownCode(error as Object) === 2300028 && FduAuthPolicy.origin(startUrl) === 'https://zlapp.fudan.edu.cn' &&
-          (/\/fudanelec\//.test(startUrl) || /fudanelec%2F/i.test(startUrl))) {
-          const phase: string = allowSso ? '身份会话接续' : '余额读取'
-          const progress: string = received.length > 0 ? '已收到响应头，正文未能及时读完' : '连接或等待服务响应未完成'
-          console.info('[DormTransport] phase=' + (allowSso ? 'sso' : 'balance') + ' headersReceived=' + String(received.length > 0))
-          failure = new HttpError(-1, 2300028, '寝室电费' + phase + '超时（' + progress + '；code 2300028），请稍后重新加载。' +
-            ' Operation timeout (phase=' + (allowSso ? 'dorm-sso' : 'dorm-balance') +
-            '; elapsedMs=' + String(Date.now() - transfer.startedAt) + '; totalBudgetMs=' + String(timeoutMs) +
-            '; redirectHop=' + String(step) + '; headersReceived=' + String(received.length > 0) + ')',
-            '', allowSso ? 'dorm-sso' : 'dorm-balance')
-          throw failure
-        }
-        failure = new HttpError(-1, thrownCode(error as Object), '网络请求失败：' + describeThrown(error as Object), '', trace.phase(transfer.code))
+        failure = new HttpError(-1, thrownCode(error as Object), '网络请求失败：' + describeThrown(error as Object), '', trace.phase(diagnosticCode))
         throw failure
       } finally {
-        receiveDeadline?.cancel()
+        transferFinished = true
         request.destroy()
-        if (portalRead) HttpUtil.activePortalReads--
         const record = RequestDiagnostics.record(epoch, CampusCookies.generation(), String(currentMethod), url,
-          transfer.status, transfer.code, Date.now() - transfer.startedAt,
-          redirectError ? 'redirect' : transfer.code !== 0 ? trace.phase(transfer.code) :
+          diagnosticStatus, diagnosticCode, Date.now() - startedAt,
+          redirectError ? 'redirect' : diagnosticCode !== 0 ? trace.phase(diagnosticCode) :
             status >= 200 && status < 300 ? 'complete' : 'http-error', trace.details()) || ''
         chainDiagnostics = (chainDiagnostics + (chainDiagnostics && record ? '\n\n' : '') + record).slice(-12000)
         if (failure !== null) failure.diagnostics = chainDiagnostics
-        if (historyRead) {
-          transfer.elapsedMs = Math.max(0, Date.now() - transfer.startedAt)
-          transfer.sentBytes = sentBytes; transfer.uploadBytes = uploadBytes; transfer.sendElapsedMs = sendElapsedMs
-          transfer.headersReceived = received.length > 0
-          transfer.receiveBudgetMs = receiveDeadline?.budgetMs ?? 0
-          transfer.timeoutSource = transfer.code === 2300028 ? (receiveDeadline?.expired ? 'receive-deadline' : 'native') : ''
-          transfer.phase = redirectError ? 'redirect' : transfer.code === 2300028 ? (received.length > 0 ? 'response-body' :
-            uploadBytes > 0 && sentBytes >= uploadBytes ? 'await-response-headers' : sentBytes > 0 ? 'upload-incomplete' : 'connect-or-send') :
-            transfer.code !== 0 ? 'transport-error' : status >= 200 && status < 300 ? 'complete' : 'http-error'
-          DormHistoryDiagnostics.record(epoch, CampusCookies.generation(), transfer)
-        }
       }
       const hopRows = received.length > 0 ? received : [responseHeaders]
-      await CampusCookies.absorb(url, hopRows, epoch)
+      await CampusCookies.absorb(url, hopRows, epoch, cookieOrder)
       for (const row of hopRows) allHops.push(row)
       if (epoch !== CampusCookies.generation()) throw new HttpError(-2, 0, '校园账号已切换，请重新加载。', '')
       const location = responseHeaders['location'] ?? received[received.length - 1]?.['location'] ?? ''
@@ -1106,7 +1029,7 @@ export class HttpUtil {
       if (allowRetry && method === http.RequestMethod.GET && status >= 500) {
         const updated = await CampusCookies.read(startUrl)
         if (updated && updated !== previousCookie) return this.sendCampus(method, startUrl, body, extraHeaders, false,
-          HttpUtil.remainingBudget(deadline, false, chainDiagnostics), allowSso, freshConnection, historyQuery)
+          HttpUtil.remainingBudget(deadline, false, chainDiagnostics), allowSso, freshConnection)
       }
       if (status >= 200 && status < 300) return {
         code: status, data: responseData, headers: responseHeaders, success: true, errorMessage: '', hopHeaders: allHops,
@@ -1115,7 +1038,7 @@ export class HttpUtil {
       if (status === 401 && allowRetry && await this.renewRejectedToken(startUrl, method, sentToken, tokenScope)) {
         this.requireTokenScope(startUrl, tokenScope)
         return this.sendCampus(method, startUrl, body, extraHeaders, false,
-          HttpUtil.remainingBudget(deadline, true, chainDiagnostics), allowSso, freshConnection, historyQuery)
+          HttpUtil.remainingBudget(deadline, true, chainDiagnostics), allowSso, freshConnection)
       }
       throw new HttpError(status, parseErrorCode(responseData), parseErrorMessage(responseData, 'HTTP ' + status), responseData, '', false, chainDiagnostics)
     }

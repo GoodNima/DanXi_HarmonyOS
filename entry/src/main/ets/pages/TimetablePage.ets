@@ -131,7 +131,7 @@ export struct TimetablePage {
   }
   private currentAccountScope(): string {
     const person = AppState.getPerson()
-    return person.getStudentId() + ':' + person.getToken() + ':' + AcademicAccount.group()
+    return person.getStudentId() + ':' + person.sessionScope() + ':' + AcademicAccount.group()
   }
   accountChanged(): void {
     const scope: string = this.currentAccountScope()

@@ -35,6 +35,7 @@ import { CampusCardMotion, CampusDropPosition, CampusDragPosition } from '../mod
 import { CampusMovingCard, CampusDragCard } from './CampusMovingCard'
 import { CampusDropIndicator } from './CampusDropIndicator'
 import { LibraryBooksRepository } from '../repository/LibraryBooksRepository'
+import { SportsBookingRepository } from '../repository/SportsBookingRepository'
 
 export interface CampusHomeLayout { read(): CampusModule[]; save(rows: CampusModule[]): Promise<void> }
 export class DefaultCampusHomeLayout implements CampusHomeLayout {
@@ -60,6 +61,7 @@ export struct CampusHome {
   @StorageLink(CampusPreviewStore.REVISION) @Watch('previewChanged') previewRevision: number = 0
   @StorageLink(CampusLiveServices.REVISION) @Watch('liveChanged') liveRevision: number = 0
   @StorageLink(LibraryBooksRepository.PIN_REVISION) @Watch('booksChanged') booksRevision: number = 0
+  @StorageLink(SportsBookingRepository.CATALOGUE_REVISION) @Watch('previewChanged') sportsRevision: number = 0
   @StorageLink('ui_material_revision') materialRevision: number = 0
   @StorageLink(AnnouncementConfig.KEY_REVISION) @Watch('configurationChanged') configRevision: number = 0
   @StorageLink(AccountIdentity.KEY_REVISION) identityRevision: number = 0

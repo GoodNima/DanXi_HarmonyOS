@@ -24,6 +24,14 @@ export class CampusHtmlNode {
     for (const child of this.children) { const match = child.findId(id); if (match !== undefined) return match }
     return undefined
   }
+  findByAttribute(tag: string, name: string, value: string): CampusHtmlNode | undefined {
+    if (this.tag === tag && this.attributes[name] === value) return this
+    for (const child of this.children) {
+      const match = child.findByAttribute(tag, name, value)
+      if (match !== undefined) return match
+    }
+    return undefined
+  }
   rows(): CampusHtmlNode[] {
     const rows: CampusHtmlNode[] = []
     for (const child of this.children) {

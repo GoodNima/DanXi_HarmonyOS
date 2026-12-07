@@ -72,6 +72,7 @@ struct ForumAccountPage {
   private pageOffset: number = 0
   private ids: number[] = []
   private collectionHoles: ForumHole[] = []
+  private collectionSection: string = ''
   private repo: ForumRepository = ForumRepository.getInstance()
   private scope: number = -1
   private reloadFlight: Promise<void> | null = null
@@ -106,6 +107,20 @@ struct ForumAccountPage {
   private current(version: number): boolean {
     return this.active && version === this.generation && this.scope === this.repo.sessionRevision()
   }
+  private isCollection(): boolean {
+    return this.section === 'favorites' || this.section === 'subscriptions'
+  }
+  private collectionRowsAvailable(): boolean {
+    return this.isCollection() && this.collectionSection === this.section && this.scope === this.repo.sessionRevision()
+  }
+  private discardCollection(): void {
+    this.collectionSection = ''
+    this.collectionHoles = []
+    this.holes = []
+    this.pageOffset = 0
+    this.hasMore = false
+    this.removedCollectionIds = []
+  }
   private reload(): Promise<void> {
     if (!this.active) return Promise.resolve()
     const key: string = this.repo.sessionRevision() + '/' + this.section + '/' + encodeURIComponent(this.tag) +
@@ -119,28 +134,45 @@ struct ForumAccountPage {
   }
   private async read(): Promise<void> {
     const version = ++this.generation
-    this.loading = !this.refreshing
+    const collection: boolean = this.isCollection()
+    const preserveCollection: boolean = this.collectionRowsAvailable()
+    this.loading = !this.refreshing && !preserveCollection
     this.error = ''
     this.verificationRequired = false
     this.moreError = ''
-    this.hasMore = false
     this.loadingMore = false
-    this.pageOffset = 0
-    this.cursor = Date.now()
+    if (!preserveCollection) {
+      this.cursor = Date.now()
+      if (collection || this.collectionSection) this.discardCollection()
+      else { this.hasMore = false; this.pageOffset = 0; this.removedCollectionIds = [] }
+    }
     this.revealed = []
     this.readError = ''
-    this.removedCollectionIds = []
+    let previouslyRemoved: number = this.removedCollectionIds.length
     try {
-      if (!await this.repo.restoreSession()) throw new Error(AppLanguage.text($r('app.string.ui_please_log_in_to_the_forum_first'), this.languageRevision))
+      const restored: boolean = await this.repo.restoreSession()
       if (!this.active || version !== this.generation) return
-      this.scope = this.repo.sessionRevision()
-      if (this.section === 'history') this.ids = ForumPreferences.history()
-      else if (this.section === 'favorites') {
-        const favorites: ForumHole[] = await this.repo.getFavoriteHoles()
-        if (!this.current(version)) return
-        this.collectionHoles = favorites
+      if (!restored) {
+        if (collection) this.discardCollection()
+        throw new Error(AppLanguage.text($r('app.string.ui_please_log_in_to_the_forum_first'), this.languageRevision))
       }
-      else if (this.section === 'subscriptions') this.ids = await this.repo.getSubscribedHoleIds()
+      const restoredScope: number = this.repo.sessionRevision()
+      if (preserveCollection && restoredScope !== this.scope) {
+        this.discardCollection()
+        previouslyRemoved = 0
+      }
+      this.scope = restoredScope
+      if (this.section === 'history') {
+        this.ids = ForumPreferences.history()
+      } else if (collection) {
+        const holes: ForumHole[] = this.section === 'favorites' ?
+          await this.repo.getFavoriteHoles() : await this.repo.getSubscribedHoles()
+        if (!this.current(version)) return
+        this.collectionHoles = holes
+        this.collectionSection = this.section
+        this.pageOffset = 0
+        this.removedCollectionIds = this.removedCollectionIds.slice(previouslyRemoved)
+      }
       if (!this.current(version)) return
       this.holes = []
       this.replies = []
@@ -176,7 +208,7 @@ struct ForumAccountPage {
     if (this.section === 'tag') {
       const rows = await this.repo.getDivisionHoles(this.cursor, 0, this.tag, 10, this.sortOrder)
       if (!this.current(version)) return
-      const times = rows.map((hole: ForumHole) => Date.parse(this.sortOrder === 'time_created' ? hole.timeCreated : hole.timeUpdated)).filter((time: number) => Number.isFinite(time))
+      const times = rows.map((hole: ForumHole) => hole.cursorTime(this.sortOrder, false)).filter((time: number) => Number.isFinite(time))
       const next: number = times.length > 0 ? Math.min(...times) : NaN
       this.hasMore = rows.length >= 10 && Number.isFinite(next) && next < this.cursor
       if (Number.isFinite(next)) this.cursor = next
@@ -209,14 +241,13 @@ struct ForumAccountPage {
     } else if (this.section === 'posts') {
       const rows = await this.repo.getMyHoles(this.cursor, 10)
       if (!this.current(version)) return
-      const next = rows.length > 0 ? Date.parse(rows[rows.length - 1].timeCreated) : NaN
+      const next = rows.length > 0 ? rows[rows.length - 1].cursorTime('time_created') : NaN
       this.hasMore = rows.length === 10 && Number.isFinite(next) && next < this.cursor
       if (Number.isFinite(next)) this.cursor = next
       const known = new Set<number>(this.holes.map((hole: ForumHole) => hole.holeId))
       this.holes = this.holes.concat(rows.filter((hole: ForumHole) => !known.has(hole.holeId)))
-    } else if (this.section === 'favorites') {
-      // iOS FavoritePage preserves the full /user/favorites response order.
-      // Append locally in small batches without re-reading each favorite hole.
+    } else if (this.section === 'favorites' || this.section === 'subscriptions') {
+      // Keep collection response order while presenting small local batches.
       const batch: ForumHole[] = this.collectionHoles.slice(this.pageOffset, this.pageOffset + 10)
       this.pageOffset += batch.length
       this.holes = this.holes.concat(batch.filter((hole: ForumHole) => !this.removedCollectionIds.includes(hole.holeId)))
@@ -224,7 +255,7 @@ struct ForumAccountPage {
     } else {
       const batch = this.ids.slice(this.pageOffset, this.pageOffset + 10)
       const rows: ForumHole[] = []
-      // Small batches keep history/subscriptions responsive without an unbounded request burst.
+      // Keep history lookups in small batches to limit concurrent requests.
       for (let index: number = 0; index < batch.length; index += 3) {
         const next = await Promise.all(batch.slice(index, index + 3).map((id: number): Promise<ForumHole | null> =>
           this.repo.getHole(id).then((hole: ForumHole): ForumHole | null => hole).catch((e: Object): ForumHole | null => {
@@ -262,7 +293,8 @@ struct ForumAccountPage {
       .finally(() => { this.readingMessages.delete(key) })
   }
   private async more(): Promise<void> {
-    if (!this.active || this.loading || this.refreshing || this.loadingMore || !this.hasMore) return
+    if (!this.current(this.generation) || this.reloadFlight !== null || this.loading ||
+      this.refreshing || this.loadingMore || !this.hasMore) return
     const version = this.generation
     this.loadingMore = true
     this.moreError = ''
@@ -468,7 +500,8 @@ struct ForumAccountPage {
               FloatingActionButton({ label: this.verificationRequired ? $r('app.string.campus_verify_continue') : $r('app.string.ui_retry'),
                 actionEnabled: !this.verifying, onAction: () => { this.manualReload() } }).width(160)
             }.width('100%').padding(24) }
-          } else if (!this.loading) {
+          }
+          if (!this.loading && (this.isCollection() ? this.collectionRowsAvailable() : !this.error)) {
             if (this.readError) { ListItem() { ErrorNotice({ message: this.readError,
               summary: this.section === 'messages' ? AppLanguage.text($r('app.string.forum_message_ack_failed'), this.languageRevision) : '',
               controlId: 'forum-account-action-diagnostics' }).padding(12) } }
@@ -484,7 +517,7 @@ struct ForumAccountPage {
             ForEach(this.replies, (floor: ForumFloor) => { ListItem() { this.ReplyCard(floor) } }, (floor: ForumFloor) => String(floor.floorId))
             ForEach(this.punishments, (item: ForumPunishment) => { ListItem() { this.PunishmentCard(item) } }, (item: ForumPunishment) => String(item.id))
             ForEach(this.messages, (item: ForumMessage) => { ListItem() { this.MessageCard(item) } }, (item: ForumMessage) => String(item.messageId) + ':' + String(item.read))
-            if (this.holes.length + this.replies.length + this.punishments.length + this.messages.length + (this.section === 'tags' ? this.visibleTags().length : 0) === 0) {
+            if (!this.error && this.holes.length + this.replies.length + this.punishments.length + this.messages.length + (this.section === 'tags' ? this.visibleTags().length : 0) === 0) {
               ListItem() { Text($r('app.string.forum_account_empty')).fontSize(14).fontColor(ThemeColors.textSecondary).width('100%').textAlign(TextAlign.Center).padding(32) }
             }
             if (this.hasMore) {

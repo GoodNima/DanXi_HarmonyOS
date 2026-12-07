@@ -7,7 +7,7 @@ import { CampusService } from './CampusService'
 import { ForumRepository } from '../repository/ForumRepository'
 import { FduRepository } from '../repository/FduRepository'
 import { CampusUtilityRepository } from '../repository/CampusUtilityRepository'
-import { ReservationRepository } from '../repository/ReservationRepository'
+import { SportsBookingRepository } from '../repository/SportsBookingRepository'
 import { CourseReviewRepository } from '../repository/CourseReviewRepository'
 import { CampusUtilitySummary, CampusAccessCard, SportsSnapshot, LifeCode } from '../model/CampusUtility'
 
@@ -78,6 +78,7 @@ export class CampusUtilities {
   }
   static preview(feature: string, force: boolean = false): Promise<CampusUtilitySummary> {
     if (!CampusUtilities.supported(feature)) return Promise.reject(new Error(AppLanguage.text($r('app.string.utility_invalid_service'))))
+    if (feature === 'sports') return Promise.resolve(CampusUtilities.sportsPreview())
     const owner = CampusUtilities.scope(feature)
     // Clear the old campus scope as soon as a user switches/logs out. Forum
     // summaries are likewise keyed to its independent session generation.
@@ -96,36 +97,38 @@ export class CampusUtilities {
     CampusUtilities.pending.set(key, task)
     return task
   }
+  static sportsPreview(): CampusUtilitySummary {
+    // The card is a local summary and never starts venue requests or SSO.
+    const catalogue = SportsBookingRepository.cachedVenues()
+    const row = new CampusUtilitySummary()
+    row.feature = 'sports'
+    row.value = catalogue === undefined ? AppLanguage.text($r('app.string.reservation_choose_place')) :
+      AppLanguage.text($r('app.string.reservation_place_count'), 0, String(catalogue.venues.length))
+    row.description = AppLanguage.text($r('app.string.reservation_preview_hint'))
+    row.secondary = catalogue?.venues.slice(0, 2).map(place => place.name).join(' · ') ?? ''
+    row.updatedAt = catalogue?.updatedAt ?? 0
+    return row
+  }
   private static async readPreview(feature: string, owner: string): Promise<CampusUtilitySummary> {
     const row = new CampusUtilitySummary(); row.feature = feature
     const repo = FduRepository.getInstance()
     if (feature === 'evaluation') {
       if (!ForumRepository.getInstance().isLoggedIn()) return CampusUtilities.login(row, true)
-      const review = await CourseReviewRepository.random(true)
+      const review = await CourseReviewRepository.random(false)
       CampusUtilities.guard(feature, owner)
       row.value = review.courseName || review.title
       row.description = review.title
       row.secondary = review.teacher
     } else {
-      if (feature === 'sports') {
-        // The campus card is an entry, not an availability probe. Reuse the
-        // venue catalog after an explicit visit without background SSO reads.
-        const places = ReservationRepository.cached()
-        row.value = places === undefined ? AppLanguage.text($r('app.string.reservation_choose_place')) :
-          AppLanguage.text($r('app.string.reservation_place_count'), 0, String(places.length))
-        row.description = AppLanguage.text($r('app.string.reservation_preview_hint'))
-        row.secondary = places?.slice(0, 2).map((place) => place.name).join(' · ') ?? ''
-        row.updatedAt = Date.now(); return row
-      }
       if (!AppState.getPerson().isLoggedIn()) return CampusUtilities.login(row, false)
-      const service = feature === 'campus_access' ? CampusService.MY_FUDAN : feature === 'sports' ? CampusService.SPORTS : CampusService.LIFE_CODE
+      const service = feature === 'campus_access' ? CampusService.MY_FUDAN : CampusService.LIFE_CODE
       const cookies = repo.cookiesFor(service)
       if (!cookies && feature !== 'campus_access') return CampusUtilities.login(row, false)
       if (feature === 'life_code') {
         // A rotating payment credential is fetched only in its explicit page.
         row.value = AppLanguage.text($r('app.string.utility_code_entry'))
         row.description = AppLanguage.text($r('app.string.utility_code_preview_hint'))
-      } else if (feature === 'campus_access') {
+      } else {
         const cards = await repo.withService(CampusService.MY_FUDAN,
           async (session: string) => CampusUtilityRepository.access(session))
         CampusUtilities.guard(feature, owner)
@@ -137,14 +140,6 @@ export class CampusUtilities {
           row.description = cards.map(card => card.status).filter(text => text.length > 0).join(' / ')
           row.secondary = cards[0].expireDate
         }
-      } else {
-        const snapshot = await CampusUtilityRepository.sports(cookies)
-        CampusUtilities.guard(feature, owner)
-        const values = [snapshot.category(0), snapshot.category(1), snapshot.category(2)]
-        row.value = AppLanguage.text($r('app.string.utility_sports_summary'), 0,
-          values[0] === undefined ? '—' : String(values[0]), values[1] === undefined ? '—' : String(values[1]), values[2] === undefined ? '—' : String(values[2]))
-        row.description = snapshot.items.slice(0, 3).map(item => item.title + ' ' + (item.times === undefined ? '—' : String(item.times))).join(' / ')
-        if (snapshot.items.length === 0) row.status = 'empty'
       }
     }
     row.updatedAt = Date.now(); return row

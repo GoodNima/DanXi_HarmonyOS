@@ -412,7 +412,7 @@ export struct DashboardPage {
 
   private currentAccountScope(): string {
     const person = AppState.getPerson()
-    return person.getStudentId() + ':' + person.getToken() + ':' + AcademicAccount.group()
+    return person.getStudentId() + ':' + person.sessionScope() + ':' + AcademicAccount.group()
   }
 
   academicChanged(force: boolean = false): void {

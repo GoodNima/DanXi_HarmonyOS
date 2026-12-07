@@ -5,6 +5,12 @@
  */
 import { FduAuthPolicy } from '../model/FduAuth'
 
+export enum CampusSessionPolicy {
+  Read = 'read',
+  ForumRead = 'forum-read',
+  SingleAttempt = 'single-attempt'
+}
+
 export class CampusService {
   /** A CAS ticket is per callback URL, but the resulting web session is per host. */
   static sessionKey(service: string): string {

@@ -53,18 +53,38 @@ export class CampusFormStore {
   }
   private static deliver(id: string, data: CampusFormData, dimension: number): void {
     data.dimension = [1, 2, 3].includes(dimension) ? dimension : 2
-    formProvider.updateForm(id, formBindingData.createFormBindingData(JSON.stringify(data)))
-      .catch(() => { /* Temporary previews may have been removed by the launcher. */ })
+    try {
+      formProvider.updateForm(id, formBindingData.createFormBindingData(JSON.stringify(data)))
+        .catch(() => { /* The launcher may have removed the form. */ })
+    } catch (e) { /* A form update must not interrupt account state changes. */ }
   }
-  static publish(data: CampusFormData): void {
+  static publish(data: CampusFormData, alwaysDeliver: boolean = false): void {
     if (!CampusFormData.supports(data.feature) || !CampusFormStore.directory) return
     const encoded = JSON.stringify(data)
-    if (CampusFormStore.read(data.feature) === encoded) return
-    CampusFormStore.write(data.feature, encoded)
+    if (CampusFormStore.read(data.feature) !== encoded) {
+      CampusFormStore.write(data.feature, encoded)
+    } else if (!alwaysDeliver) {
+      return
+    }
     const snapshot = CampusFormData.read(encoded, data.feature)
     for (const row of CampusFormStore.registrations()) if (row.feature === data.feature) CampusFormStore.deliver(row.id, snapshot, row.dimension)
   }
   static clear(): void {
-    for (const feature of ['timetable', 'card', 'electricity', 'bus']) CampusFormStore.publish(CampusFormData.empty(feature))
+    if (!CampusFormStore.directory) return
+    for (const feature of ['timetable', 'card', 'electricity', 'bus']) {
+      const empty = CampusFormData.empty(feature)
+      try {
+        // The old value may still be visible if the launcher rejected an
+        // earlier delivery, even when the saved snapshot is already empty.
+        CampusFormStore.publish(empty, true)
+      } catch (e) {
+        // If an empty snapshot cannot be written, remove the previous private
+        // snapshot and still clear the forms already registered with the launcher.
+        try { fs.unlinkSync(CampusFormStore.path(feature)) } catch (error) {}
+        for (const row of CampusFormStore.registrations()) {
+          if (row.feature === feature) CampusFormStore.deliver(row.id, empty, row.dimension)
+        }
+      }
+    }
   }
 }

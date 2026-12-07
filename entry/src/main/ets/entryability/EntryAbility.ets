@@ -146,13 +146,11 @@ export default class EntryAbility extends UIAbility {
     CourseReviewCatalogStore.init(this.context.cacheDir);
     const restores: Promise<void>[] = [NetworkProxy.init(), HapticFeedback.init(), ClassroomPreference.init(),
       ForumLocalState.restore(), AppState.init(), AppLanguage.init(this.context)];
-    const failures: Error[] = [];
     // A rejected preference must not release the page while account/cookie or
     // hidden-post restoration is still pending. Join every independent task.
-    await Promise.all(restores.map((task: Promise<void>): Promise<void> => task.catch((error: Error): void => {
-      failures.push(error);
+    await Promise.all(restores.map((task: Promise<void>): Promise<void> => task.catch((): void => {
+      hilog.warn(DOMAIN, 'testTag', 'Could not restore a saved startup setting');
     })));
-    if (failures.length > 0) throw new Error(failures[0].message);
     if (!AppState.isLoggedIn()) CampusFormStore.clear();
     if (this.mainWindow !== null) await Appearance.init(this.context, this.mainWindow);
     hilog.info(DOMAIN, 'testTag', 'App state initialized (prefs ready: %{public}s)',

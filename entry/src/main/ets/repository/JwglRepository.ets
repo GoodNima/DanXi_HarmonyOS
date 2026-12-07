@@ -42,8 +42,10 @@ import { BaseRepository } from './BaseRepository'
 import { HttpResponse, HttpError } from '../util/HttpUtil'
 import { AppLanguage } from '../common/AppLanguage'
 import {
-  Course, CourseGrade, ExamSchedule, GpaListItem, SemesterInfo, TimeTableEntry,
+  Course, CourseGrade, ExamSchedule, GpaListItem, SemesterInfo,
 } from '../model/Academic'
+import { TimetableSchedule } from '../model/TimetableSchedule'
+import { CampusHtml } from '../model/CampusHtml'
 
 /**
  * Upstream `Constant.defaultUserAgent`, mobile branch
@@ -90,7 +92,7 @@ interface ActivityJson {
 }
 
 interface GpaEnvelope {
-  data?: GpaRowJson[]
+  data?: Object
 }
 
 interface GpaRowJson {
@@ -105,7 +107,7 @@ interface GpaRowJson {
 }
 
 interface GradeEnvelope {
-  semesterId2studentGrades?: Record<string, GradeRowJson[]>
+  semesterId2studentGrades?: Record<string, Object>
 }
 
 interface GradeRowJson {
@@ -149,17 +151,6 @@ export class JwglRepository extends BaseRepository {
   /** Upstream getGradeSheetUrl (:38-39). */
   static readonly GRADE_SHEET_URL: string =
     'https://fdjwgl.fudan.edu.cn/student/for-std/grade/sheet/info/'
-
-  /**
-   * Palette for the timetable colour bar. Presentation only: picked from the
-   * course name so a course keeps one colour across renders. Upstream derives
-   * its colours from the course's own theme; this port has no such source, so
-   * it does not pretend to.
-   */
-  private static readonly PALETTE: string[] = [
-    '#4A90D9', '#5BA85B', '#D98B4A', '#9B6BD9',
-    '#D95B8B', '#4AA8A8', '#C0A03C', '#7A7AD9',
-  ]
 
   private static instance: JwglRepository | null = null
 
@@ -244,55 +235,7 @@ export class JwglRepository extends BaseRepository {
 
   // ─────────────────────────── public fetches ───────────────────────────
 
-  /**
-   * Which teaching week the caller means.
-   *
-   * `week <= 0` resolves to the current week from the semester's start date, or
-   * — when no start date is published — returns every course unfiltered rather
-   * than guessing a week and silently hiding most of the timetable.
-   */
-  async getTimetable(week: number = 0): Promise<TimeTableEntry[]> {
-    if (!this.hasSession()) {
-      throw this.sessionError()
-    }
-    const semester: SemesterInfo = await this.currentSemester()
-    const body: string = await this.fetchText(
-      JwglRepository.PRINT_DATA_URL + encodeURIComponent(semester.id) + '/print-data'
-    )
-    const courses: Course[] = JwglRepository.parseActivities(body)
-    if (courses.length === 0) {
-      throw new HttpError(200, 0, '课表返回了 0 门课程，接口结构可能已变化。', body)
-    }
-    let targetWeek: number = week
-    if (targetWeek <= 0) {
-      targetWeek = 0
-      if (semester.startDate.length > 0) {
-        targetWeek = timeWeek(semester.startDate, new Date())
-      }
-    }
-    const entries: TimeTableEntry[] = []
-    for (const course of courses) {
-      // Upstream compares the 1-based week directly against `weekIndexes`
-      // (lib/model/time_table.dart:213, :234). A week of 0 means "no filter".
-      if (targetWeek > 0 && course.weekIndexes.indexOf(targetWeek) < 0) {
-        continue
-      }
-      const entry: TimeTableEntry = {
-        courseName: course.name,
-        teacher: course.teachers.join('、'),
-        location: course.room,
-        weekday: course.weekday,
-        startSection: course.startUnit,
-        endSection: course.endUnit,
-        weeks: course.weekIndexes,
-        color: JwglRepository.colorFor(course.name),
-      }
-      entries.push(entry)
-    }
-    return entries
-  }
-
-  /** Every course activity of the current semester, unexpanded. */
+  /** All course activities for the selected semester, or the current semester by default. */
   async getCourses(semesterId: string = ''): Promise<Course[]> {
     if (!this.hasSession()) {
       throw this.sessionError()
@@ -439,8 +382,8 @@ export class JwglRepository extends BaseRepository {
     if (semesters.length === 0) {
       throw new HttpError(200, 0, '未能从选课页面解析出学期列表，接口结构可能已变化。', html)
     }
-    // Upstream selects by the id the DOM's first <option> carries, not by array
-    // order (time_table_repository.dart:190-194), and falls back to the newest.
+    // Upstream reads the first option under #allSemesters (time_table_repository.dart:190-194).
+    // Keep the existing local fallback when the page supplies no default id.
     const defaultId: string = JwglRepository.parseDefaultSemesterId(html)
     const chosen: SemesterInfo | null = JwglRepository.selectDefault(semesters, defaultId)
     if (chosen === null) {
@@ -505,8 +448,7 @@ export class JwglRepository extends BaseRepository {
   }
 
   /**
-   * The semester the page marks as current, or the newest when the id is
-   * missing or unknown.
+   * The semester the page marks as current, or the newest when the id is absent.
    *
    * Upstream resolves the default by DOM id (:190-194) rather than by array
    * position, so an id that is not in the list must not silently select the
@@ -530,11 +472,30 @@ export class JwglRepository extends BaseRepository {
     return semesters[0]
   }
 
-  /** First `<option>` value under the element with id `allSemesters`. */
+  /** First option under the allSemesters dropdown. */
   static parseDefaultSemesterId(html: string): string {
-    const match: RegExpMatchArray | null =
-      html.match(/id="allSemesters"[\s\S]{0,4000}?<option[^>]*value="([^"]*)"/)
-    return match && match.length > 1 ? match[1] : ''
+    const markup = html.replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    const selects = /<select(?=[\s>])((?:[^"'<>]|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/select\s*>/gi
+    let select: RegExpExecArray | null = selects.exec(markup)
+    while (select !== null) {
+      if (JwglRepository.readAttribute(select[1], 'id') === 'allSemesters') {
+        const firstOption = /<option(?=[\s>])((?:[^"'<>]|"[^"]*"|'[^']*')*)>/i.exec(select[2])
+        return firstOption === null ? '' : JwglRepository.readAttribute(firstOption[1], 'value')
+      }
+      select = selects.exec(markup)
+    }
+    return ''
+  }
+
+  private static readAttribute(attributes: string, name: string): string {
+    const pattern = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+)))?/g
+    let attribute: RegExpExecArray | null = pattern.exec(attributes)
+    while (attribute !== null) {
+      if (attribute[1].toLowerCase() === name) return attribute[2] ?? attribute[3] ?? attribute[4] ?? ''
+      attribute = pattern.exec(attributes)
+    }
+    return ''
   }
 
   /**
@@ -544,70 +505,67 @@ export class JwglRepository extends BaseRepository {
    * (edu_service_repository.dart:77-92).
    */
   static parseStudentId(body: string): string {
-    const vms: PrintVm[] = JwglRepository.printVms(body)
-    if (vms.length === 0) {
-      throw new HttpError(200, 0, '课表数据缺少 studentTableVms，接口结构可能已变化。', body)
+    const id: Object | undefined = JwglRepository.printVm(body).id
+    if (typeof id !== 'number' || !Number.isSafeInteger(id)) {
+      throw new HttpError(200, 0, '课表数据缺少有效的学生 id，接口结构可能已变化。', body)
     }
-    const id: string = JwglRepository.textOf(vms[0].id)
-    if (id.length === 0) {
-      throw new HttpError(200, 0, '课表数据缺少学生 id，接口结构可能已变化。', body)
-    }
-    return id
+    return String(id)
   }
 
   /**
    * The course activities of a print-data payload.
    *
-   * Upstream `Course.fromJWGLJson` (lib/model/time_table.dart:302-320) keeps
-   * `startUnit`, `endUnit`, `weekday` and `weekIndexes` 1-based and does not
-   * validate them. An activity missing a course name is dropped rather than
-   * rendered as a blank row.
+   * Upstream `Course.fromJWGLJson` (lib/model/time_table.dart:302-321) shifts
+   * Sunday week indexes for the Monday-based timetable. Reject malformed
+   * activities before the caller can replace the last complete snapshot.
    */
   static parseActivities(body: string): Course[] {
-    const vms: PrintVm[] = JwglRepository.printVms(body)
+    const activities: ActivityJson[] | undefined = JwglRepository.printVm(body).activities
+    // A valid empty array means no classes. An invalid envelope must not replace the cached term.
+    if (!Array.isArray(activities)) {
+      throw new HttpError(200, 0, '课表数据缺少有效的 activities 数组，接口结构可能已变化。', body)
+    }
+    const invalidActivity = (): HttpError =>
+      new HttpError(200, 0, '课表数据的 activities 含无效课程记录，接口结构可能已变化。', body)
     const out: Course[] = []
-    if (vms.length === 0) {
-      return out
-    }
-    const activities: ActivityJson[] | undefined = vms[0].activities
-    if (!activities) {
-      return out
-    }
     for (const activity of activities) {
-      const name: string = JwglRepository.textOf(activity.courseName)
-      if (name.length === 0) {
-        continue
+      if (activity === null || typeof activity !== 'object' || Array.isArray(activity)) {
+        throw invalidActivity()
+      }
+      const rawWeeks: Object[] = activity.weekIndexes ?? []
+      const rawTeachers: Object[] = activity.teachers ?? []
+      if (!Array.isArray(rawWeeks) || !Array.isArray(rawTeachers)) {
+        throw invalidActivity()
       }
       const weeks: number[] = []
-      const rawWeeks: Object[] | undefined = activity.weekIndexes
-      if (rawWeeks) {
-        for (const raw of rawWeeks) {
-          const week: number = JwglRepository.intOf(raw, -1)
-          if (week > 0) {
-            weeks.push(week)
-          }
+      for (const raw of rawWeeks) {
+        const week: number = Number(JwglRepository.textOf(raw))
+        if (!Number.isInteger(week) || week < 1) {
+          throw invalidActivity()
         }
+        weeks.push(week)
       }
       const teachers: string[] = []
-      const rawTeachers: Object[] | undefined = activity.teachers
-      if (rawTeachers) {
-        for (const raw of rawTeachers) {
-          const teacher: string = JwglRepository.textOf(raw)
-          if (teacher.length > 0) {
-            teachers.push(teacher)
-          }
+      for (const raw of rawTeachers) {
+        const teacher: string = JwglRepository.textOf(raw)
+        if (teacher.length > 0) {
+          teachers.push(teacher)
         }
       }
       const course: Course = {
         id: JwglRepository.textOf(activity.lessonId),
         code: JwglRepository.textOf(activity.lessonCode),
-        name: name,
+        name: typeof activity.courseName === 'string' ? activity.courseName : '',
         teachers: teachers,
         room: JwglRepository.textOf(activity.room),
-        weekday: JwglRepository.intOf(activity.weekday, 0),
-        startUnit: JwglRepository.intOf(activity.startUnit, 0),
-        endUnit: JwglRepository.intOf(activity.endUnit, 0),
+        weekday: Number(JwglRepository.textOf(activity.weekday)),
+        startUnit: Number(JwglRepository.textOf(activity.startUnit)),
+        endUnit: Number(JwglRepository.textOf(activity.endUnit)),
         weekIndexes: weeks,
+      }
+      TimetableSchedule.alignJwglSunday(course)
+      if (!TimetableSchedule.valid(course, true)) {
+        throw invalidActivity()
       }
       out.push(course)
     }
@@ -623,8 +581,9 @@ export class JwglRepository extends BaseRepository {
    * would query for the wrong cohort.
    */
   static parseGpaSearchIndex(html: string): GpaSearchParams {
-    const grade: string = JwglRepository.inputValue(html, 'grade')
-    const dept: string = JwglRepository.inputValue(html, 'departmentAssoc')
+    const form = CampusHtml.parse(html)
+    const grade: string = form.findByAttribute('input', 'name', 'grade')?.attributes['value'] ?? ''
+    const dept: string = form.findByAttribute('input', 'name', 'departmentAssoc')?.attributes['value'] ?? ''
     if (grade.length === 0 || dept.length === 0) {
       throw new HttpError(200, 0, 'GPA 查询页缺少 grade / departmentAssoc 隐藏字段。', html)
     }
@@ -648,11 +607,17 @@ export class JwglRepository extends BaseRepository {
     } catch (e) {
       throw new HttpError(200, 0, 'GPA 查询返回的不是 JSON，可能是登录页。', body)
     }
-    if (!envelope || !envelope.data) {
+    const data = envelope?.data
+    if (data === undefined || data === null) {
       throw new HttpError(200, 0, 'GPA 响应缺少 data 字段，接口结构可能已变化。', body)
     }
+    if (!Array.isArray(data)) {
+      throw new HttpError(200, 0, 'GPA 响应的 data 字段不是列表。', body)
+    }
     const out: GpaListItem[] = []
-    for (const row of envelope.data) {
+    for (const value of data as Object[]) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) continue
+      const row = value as GpaRowJson
       const item: GpaListItem = {
         name: JwglRepository.textOf(row.name),
         id: JwglRepository.textOf(row.code),
@@ -687,20 +652,28 @@ export class JwglRepository extends BaseRepository {
     } catch (e) {
       throw new HttpError(200, 0, '成绩查询返回的不是 JSON，可能是登录页。', body)
     }
-    if (!envelope || !envelope.semesterId2studentGrades) {
+    const semesterGrades = envelope?.semesterId2studentGrades
+    if (semesterGrades === undefined || semesterGrades === null) {
       throw new HttpError(200, 0, '成绩响应缺少 semesterId2studentGrades 字段。', body)
     }
-    const rows: GradeRowJson[] | undefined =
-      envelope.semesterId2studentGrades[semesterId]
-    if (!rows) {
+    if (typeof semesterGrades !== 'object' || Array.isArray(semesterGrades)) {
+      throw new HttpError(200, 0, '成绩响应的 semesterId2studentGrades 字段不是学期映射。', body)
+    }
+    const rows = semesterGrades[semesterId]
+    if (rows === undefined || rows === null) {
       throw new HttpError(
         200, 0,
         '成绩响应中没有该学期的数据（学期 id 可能不正确）。',
         body
       )
     }
+    if (!Array.isArray(rows)) {
+      throw new HttpError(200, 0, '成绩响应的学期数据不是列表。', body)
+    }
     const out: CourseGrade[] = []
-    for (const row of rows) {
+    for (const value of rows as Object[]) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) continue
+      const row = value as GradeRowJson
       const lessonCode: string = JwglRepository.textOf(row.lessonCode)
       const courseCode: string = JwglRepository.textOf(row.courseCode)
       const name: string = JwglRepository.textOf(row.courseName)
@@ -817,28 +790,19 @@ export class JwglRepository extends BaseRepository {
 
   // ─────────────────────────── small helpers ───────────────────────────
 
-  private static printVms(body: string): PrintVm[] {
+  private static printVm(body: string): PrintVm {
     let envelope: PrintEnvelope | null = null
     try {
       envelope = JSON.parse(body) as PrintEnvelope
     } catch (e) {
       throw new HttpError(200, 0, '课表数据不是 JSON，可能是登录页。', body)
     }
-    if (!envelope || !envelope.studentTableVms) {
-      return []
+    const rows: PrintVm[] | undefined = envelope?.studentTableVms
+    if (!Array.isArray(rows) || rows.length === 0 || rows[0] === null ||
+      typeof rows[0] !== 'object' || Array.isArray(rows[0])) {
+      throw new HttpError(200, 0, '课表数据缺少有效的 studentTableVms，接口结构可能已变化。', body)
     }
-    return envelope.studentTableVms
-  }
-
-  /** Value of the `<input name="…">` whose name matches exactly. */
-  private static inputValue(html: string, name: string): string {
-    const tagMatch: RegExpMatchArray | null =
-      html.match(new RegExp('<input[^>]*name="' + name + '"[^>]*>'))
-    if (!tagMatch) {
-      return ''
-    }
-    const valueMatch: RegExpMatchArray | null = tagMatch[0].match(/value="([^"]*)"/)
-    return valueMatch && valueMatch.length > 1 ? valueMatch[1] : ''
+    return rows[0]
   }
 
   /** Inner text of every `<span>` in a fragment, tags stripped and trimmed. */
@@ -865,15 +829,6 @@ export class JwglRepository extends BaseRepository {
     text = text.replace(/&quot;/g, '"')
     text = text.replace(/&#39;/g, "'")
     return text.replace(/\s+/g, ' ').trim()
-  }
-
-  /** Stable colour for a course name. */
-  private static colorFor(name: string): string {
-    let sum: number = 0
-    for (let i = 0; i < name.length; i++) {
-      sum = (sum + name.charCodeAt(i)) % 100000
-    }
-    return JwglRepository.PALETTE[sum % JwglRepository.PALETTE.length]
   }
 
   /** `yyyy-MM-dd` + 1 day; `''` when unparseable. */
@@ -921,23 +876,4 @@ export function formatIsoDate(date: Date): string {
   const month: string = String(date.getMonth() + 1).padStart(2, '0')
   const day: string = String(date.getDate()).padStart(2, '0')
   return year + '-' + month + '-' + day
-}
-
-/**
- * Teaching week of `now` for a semester whose week 1 starts on `startDateIso`.
- * Returns 0 when the date is unknown or `now` is before the semester.
- */
-export function timeWeek(startDateIso: string, now: Date): number {
-  if (startDateIso.length === 0) {
-    return 0
-  }
-  const ms: number = Date.parse(startDateIso + 'T00:00:00')
-  if (isNaN(ms)) {
-    return 0
-  }
-  const diff: number = now.getTime() - ms
-  if (diff < 0) {
-    return 0
-  }
-  return Math.floor(diff / (7 * 24 * 60 * 60 * 1000)) + 1
 }

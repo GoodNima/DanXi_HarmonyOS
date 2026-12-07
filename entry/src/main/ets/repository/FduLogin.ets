@@ -112,6 +112,7 @@ export class FduLoginError extends Error {
 const CAPTCHA_CODE_NEEDED: string = '请输入验证码'
 
 export class FduLogin {
+  static readonly STEP_TIMEOUT_MS: number = 15000
   private static readonly ID_HOST: string = 'https://id.fudan.edu.cn'
   private static readonly ID_HOSTNAME: string = 'id.fudan.edu.cn'
 
@@ -191,13 +192,16 @@ export class FduLogin {
    * a single call and reports every hop's headers through `lastHopHeaders()`;
    * there is no way to ask this SDK to stop at a 3xx instead.
    */
-  private async walkToLogin(service: string): Promise<Record<string, string>> {
+  private async walkToLogin(service: string, remainingBudget?: () => number): Promise<Record<string, string>> {
     const cookieEpoch = CampusCookies.generation()
-    const response: HttpResponse = await this.http.hop(service, this.browserHeaders())
+    const cookieOrder = CampusCookies.responseOrder()
+    const response: HttpResponse = await this.http.hop(service, this.browserHeaders(), FduLogin.stepTimeout(remainingBudget))
+    FduLogin.requireEpoch(cookieEpoch)
+    remainingBudget?.()
     const hops: Record<string, string>[] = response.hopHeaders ?? this.http.lastHopHeaders()
     this.serviceEntry = service
     this.loginHops = hops
-    await CampusCookies.absorb(service, hops, cookieEpoch)
+    await CampusCookies.absorb(service, hops, cookieEpoch, cookieOrder)
 
     // Cookies are not only set on the last response — CAS sets REQID on the very
     // hop that hands out `lck` — so every hop contributes.
@@ -298,12 +302,14 @@ export class FduLogin {
   }
 
   /** Step 2 — the server's RSA public key, as base64 SPKI (DER). */
-  private async fetchPublicKey(): Promise<Uint8Array> {
+  private async fetchPublicKey(remainingBudget?: () => number): Promise<Uint8Array> {
     const response: HttpResponse = await this.http.post(
       FduLogin.ID_HOST + '/idp/authn/getJsPublicKey',
       '{}',
-      this.jsonHeaders()
+      this.jsonHeaders(),
+      FduLogin.stepTimeout(remainingBudget)
     )
+    remainingBudget?.()
     this.absorbCookies(response)
     let parsed: PublicKeyResponse | null = null
     try {
@@ -334,13 +340,15 @@ export class FduLogin {
   }
 
   /** Step 3 — exchange `lck` for the authentication chain. */
-  private async fetchAuthChainCode(lck: string, entityId: string): Promise<string> {
+  private async fetchAuthChainCode(lck: string, entityId: string, remainingBudget?: () => number): Promise<string> {
     const payload: Record<string, string> = { 'lck': lck, 'entityId': entityId }
     const response: HttpResponse = await this.http.post(
       FduLogin.ID_HOST + '/idp/authn/queryAuthMethods',
       JSON.stringify(payload),
-      this.jsonHeaders()
+      this.jsonHeaders(),
+      FduLogin.stepTimeout(remainingBudget)
     )
+    remainingBudget?.()
     this.absorbCookies(response)
 
     let parsed: QueryAuthMethodsResponse | null = null
@@ -440,7 +448,9 @@ export class FduLogin {
     entityId: string,
     authChainCode: string,
     studentId: string,
-    encryptedPassword: string
+    encryptedPassword: string,
+    remainingBudget?: () => number,
+    beforeDispatch?: () => void
   ): Promise<string> {
     const authPara: Record<string, string> = {
       'loginName': studentId,
@@ -458,7 +468,9 @@ export class FduLogin {
     const response: HttpResponse = await this.http.post(
       FduLogin.ID_HOST + '/idp/authn/authExecute',
       JSON.stringify(payload),
-      this.jsonHeaders()
+      this.jsonHeaders(),
+      FduLogin.stepTimeout(remainingBudget),
+      beforeDispatch
     )
     this.absorbCookies(response)
 
@@ -520,21 +532,31 @@ export class FduLogin {
   /** Reuse the shared ID/CAS jar exactly as upstream's first request and CAS
    * auto-submit form. This never submits a password or presents UI. */
   async resume(service: string, entry: string = service, options?: CampusSsoReadOptions): Promise<FduSession> {
-    const scoped: CampusSsoReadOptions | undefined = options ?? (DormRequestPolicy.isDorm(service) ? {
+    const dorm = DormRequestPolicy.isDorm(service)
+    const scoped: CampusSsoReadOptions | undefined = options ?? (dorm ? {
       timeoutMs: DormRequestPolicy.WAIT_MS, freshConnection: false, fallbackCookies: ''
     } : undefined)
     const epoch = CampusCookies.generation()
     const deadline: number = Date.now() + (scoped?.timeoutMs ?? 15000)
-    let response = await this.http.getCampusSso(entry, scoped)
-    FduLogin.requireEpoch(epoch)
-    return this.completeSsoResponse(service, entry, response, scoped, deadline, epoch, response.hopHeaders ?? [])
+    try {
+      const response = await this.http.getCampusSso(entry, scoped)
+      FduLogin.requireEpoch(epoch)
+      return await this.completeSsoResponse(service, entry, response, scoped, deadline, epoch, response.hopHeaders ?? [])
+    } catch (e) {
+      if (dorm && e instanceof HttpError && e.statusCode === -1 && e.code === 2300028 && e.transportPhase !== 'dorm-sso') {
+        throw new HttpError(e.statusCode, e.code,
+          '寝室电费身份会话接续超时，请稍后重新加载。' + ' Operation timeout (phase=dorm-sso; transfer=' + e.transportPhase + ')',
+          e.body, 'dorm-sso', e.authenticationRecovery, e.diagnostics)
+      }
+      throw e as Error
+    }
   }
 
   /** Complete returned result forms, whether reached by an existing ID session
    * or by authnEngine after an explicit credential exchange. */
   private async completeSsoResponse(service: string, entry: string, initial: HttpResponse,
     scoped: CampusSsoReadOptions | undefined, deadline: number, epoch: number,
-    initialHops: Record<string, string>[]): Promise<FduSession> {
+    initialHops: Record<string, string>[], remainingBudget?: () => number): Promise<FduSession> {
     let response = initial
     let finalUrl = response.finalUrl ?? CasTicket.finalUrl(entry, response.hopHeaders ?? [])
     let hops: Record<string, string>[] = initialHops
@@ -551,6 +573,7 @@ export class FduLogin {
       FduLogin.requireEpoch(epoch)
       const savedCookies: string = await CampusCookies.read(finalUrl)
       FduLogin.requireEpoch(epoch)
+      const credentialRemaining: number = remainingBudget === undefined ? Infinity : remainingBudget()
       cookies = savedCookies || (FduAuthPolicy.isServiceUrl(finalUrl, service) ? scoped?.fallbackCookies ?? '' : '')
       if ((!requiresQr || FduAuthPolicy.isLifeCodeDocument(finalUrl, response.data)) &&
         FduAuthPolicy.isServiceDocument(finalUrl, service, response.data, cookies)) {
@@ -584,14 +607,13 @@ export class FduLogin {
         returnedToService = true
         target = service
       } else break
-      const remaining: number = deadline - Date.now()
+      const remaining: number = Math.min(deadline - Date.now(), credentialRemaining)
       if (remaining <= 0) throw new HttpError(-1, 2300028,
         DormRequestPolicy.isDorm(service) ? '寝室电费身份会话接续超时，请稍后重新加载。' : '校园服务会话接续超时，请稍后重新加载。',
         '', DormRequestPolicy.isDorm(service) ? 'dorm-sso' : 'campus-sso', false, diagnostics)
       const nextOptions: CampusSsoReadOptions = {
         timeoutMs: remaining, freshConnection: scoped?.freshConnection ?? false,
-        fallbackCookies: FduAuthPolicy.origin(target) === FduAuthPolicy.origin(service) ? scoped?.fallbackCookies ?? '' : '',
-        historyQuery: scoped?.historyQuery
+        fallbackCookies: FduAuthPolicy.origin(target) === FduAuthPolicy.origin(service) ? scoped?.fallbackCookies ?? '' : ''
       }
       FduLogin.requireEpoch(epoch)
       response = post && form !== null ? await this.http.postCampusSso(target, form.fields, nextOptions) :
@@ -642,16 +664,19 @@ export class FduLogin {
   }
 
   /** Step 5 — trade the login token for a ticket-bearing URL. */
-  private async exchangeTokenForTicket(loginToken: string, service: string): Promise<FduSession> {
+  private async exchangeTokenForTicket(loginToken: string, service: string, remainingBudget?: () => number): Promise<FduSession> {
     const epoch = CampusCookies.generation()
-    const deadline = Date.now() + 15000
+    const timeoutMs: number = FduLogin.stepTimeout(remainingBudget)
+    const deadline = Date.now() + timeoutMs
     const engineUrl = FduLogin.ID_HOST + '/idp/authCenter/authnEngine'
     const response: HttpResponse = await this.http.postForm(
       engineUrl,
       { 'loginToken': loginToken },
-      this.browserHeaders({ 'Referer': FduLogin.ID_HOST + '/ac/' })
+      this.browserHeaders({ 'Referer': FduLogin.ID_HOST + '/ac/' }),
+      timeoutMs
     )
     FduLogin.requireEpoch(epoch)
+    remainingBudget?.()
     const hops: Record<string, string>[] = response.hopHeaders ?? []
     if (hops.length === 0) this.absorbCookies(response)
     for (const cookie of FduAuthPolicy.cookiesForOrigin(engineUrl, hops, FduAuthPolicy.ID_ORIGIN)) {
@@ -660,6 +685,8 @@ export class FduLogin {
     const finalUrl = response.finalUrl ?? CasTicket.finalUrl(engineUrl, hops)
     if (FduAuthPolicy.isServiceLanding(finalUrl, service)) {
       const scopedCookies = await CampusCookies.read(finalUrl)
+      FduLogin.requireEpoch(epoch)
+      remainingBudget?.()
       const cookies = scopedCookies || FduAuthPolicy.cookieHeader(FduAuthPolicy.cookiesForOrigin(engineUrl, hops,
         FduAuthPolicy.origin(service)))
       if (FduAuthPolicy.isServiceDocument(finalUrl, service, response.data, cookies)) {
@@ -674,7 +701,7 @@ export class FduLogin {
       const form = CampusSsoForm.fromHtml(response.data, finalUrl, service, this.serviceEntry, proofHops)
       if (form !== null) {
         return this.completeSsoResponse(service, this.serviceEntry, response, undefined,
-          deadline, epoch, proofHops)
+          deadline, epoch, proofHops, remainingBudget)
       }
       // Missing CAS markup alone is not evidence of another authentication step.
       const loginDocument: boolean = FduAuthPolicy.isLoginDocument(response.data)
@@ -691,12 +718,14 @@ export class FduLogin {
     return { targetUrl: target, cookies: this.cookieHeader() }
   }
 
-  /**
-   * Full login. On success the ticket URL is returned WITHOUT being fetched:
-   * redeeming it is the caller's job, because the ticket must be spent against
-   * the service the caller actually wanted, and a ticket is single-use.
-   */
-  async login(service: string, studentId: string, password: string): Promise<FduSession> {
+  private static stepTimeout(remainingBudget?: () => number): number {
+    return Math.min(FduLogin.STEP_TIMEOUT_MS, remainingBudget?.() ?? FduLogin.STEP_TIMEOUT_MS)
+  }
+
+  /** A validated service landing includes serviceCookies. Otherwise the caller
+   * redeems the single-use ticket at targetUrl for the requested service. */
+  async login(service: string, studentId: string, password: string,
+    remainingBudget?: () => number, beforeDispatch?: () => void): Promise<FduSession> {
     if (studentId.length === 0 || password.length === 0) {
       throw new FduLoginError(
         FduLoginFailure.CREDENTIALS_INVALID,
@@ -712,19 +741,19 @@ export class FduLogin {
     this.loginHops = []
     const epoch = CampusCookies.generation()
     try {
-      const params: Record<string, string> = await this.walkToLogin(service)
+      const params: Record<string, string> = await this.walkToLogin(service, remainingBudget)
       FduLogin.requireEpoch(epoch)
       const lck: string = params['lck']
       const entityId: string = params['entityId']
-      const chainCode: string = await this.fetchAuthChainCode(lck, entityId)
+      const chainCode: string = await this.fetchAuthChainCode(lck, entityId, remainingBudget)
       FduLogin.requireEpoch(epoch)
-      const spki: Uint8Array = await this.fetchPublicKey()
+      const spki: Uint8Array = await this.fetchPublicKey(remainingBudget)
       FduLogin.requireEpoch(epoch)
       const encrypted: string = await this.encryptPassword(spki, password)
       FduLogin.requireEpoch(epoch)
-      const token: string = await this.authExecute(lck, entityId, chainCode, studentId, encrypted)
+      const token: string = await this.authExecute(lck, entityId, chainCode, studentId, encrypted, remainingBudget, beforeDispatch)
       FduLogin.requireEpoch(epoch)
-      return await this.exchangeTokenForTicket(token, service)
+      return await this.exchangeTokenForTicket(token, service, remainingBudget)
     } catch (e) {
       if (e instanceof FduLoginError && this.loginUrl.length > 0 &&
         (e.failure === FduLoginFailure.ENHANCED_AUTH_REQUIRED || e.failure === FduLoginFailure.CAPTCHA_REQUIRED)) {

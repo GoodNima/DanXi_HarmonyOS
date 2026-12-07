@@ -93,8 +93,7 @@ export class AnnouncementConfig {
     try {
       return await HttpUtil.getInstance().get(AnnouncementConfig.URL, undefined, headers, AnnouncementConfig.FIRST_READ_MS)
     } catch (e) {
-      if (!(e instanceof HttpError) || !e.isNetworkFailure() || e.authenticationRecovery ||
-        ![0, 2300005, 2300006, 2300007, 2300028, 2300052, 2300055, 2300056, 2300999].includes(e.code)) throw e as Error
+      if (!(e instanceof HttpError) || !e.isTransientTransport()) throw e as Error
       previous = e
     }
     const remaining: number = AnnouncementConfig.READ_BUDGET_MS - (Date.now() - started)

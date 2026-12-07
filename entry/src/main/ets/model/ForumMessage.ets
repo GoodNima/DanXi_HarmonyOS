@@ -1,4 +1,4 @@
-import { ForumFloor, jsonString, jsonNumber, jsonBoolean, jsonObject } from './Forum'
+import { ForumFloor, jsonString, jsonNumber, jsonBoolean, jsonObject, parseObjectArray, requirePageId } from './Forum'
 
 /** Wire names match upstream OTMessage; report messages wrap their floor in data.floor. */
 export class ForumMessage {
@@ -10,6 +10,20 @@ export class ForumMessage {
   read: boolean = false
   floor: ForumFloor | null = null
   reportReason: string = ''
+
+  static pageFromJson(text: string, pageSize: number): ForumMessage[] {
+    const rows = parseObjectArray(text, true).map((item: Record<string, Object>): ForumMessage => {
+      const message = ForumMessage.fromJson(item)
+      requirePageId(message.messageId)
+      return message
+    })
+    // The message cursor uses the oldest readable timestamp on the page.
+    if (rows.length >= pageSize && !rows.some((row: ForumMessage): boolean => Number.isFinite(Date.parse(row.created)))) {
+      throw new Error('服务器返回了非预期的响应格式')
+    }
+    return rows
+  }
+
   static fromJson(source: Record<string, Object>): ForumMessage {
     const row = new ForumMessage()
     row.messageId = jsonNumber(source, 'message_id')

@@ -153,7 +153,7 @@ export struct ForumPage {
 
   private refreshFeed(forceDivisions: boolean = false): void {
     if (!this.active || !this.sessionActive) return
-    if (!this.loadContent()) return
+    if (!this.loadContent(true)) return
     this.loadDivisions(forceDivisions)
     this.repo.getMe(true).catch(() => {})
     this.loadActivities(true)
@@ -164,7 +164,7 @@ export struct ForumPage {
     if (this.verifying) return
     const required: boolean = divisionsOnly ? this.divisionsVerificationRequired :
       this.verificationRequired || this.divisionsVerificationRequired
-    if (!required) { if (divisionsOnly) this.loadDivisions(true); else this.loadContent(); return }
+    if (!required) { if (divisionsOnly) this.loadDivisions(true); else this.loadContent(true); return }
     if (!FduRepository.getInstance().canLoginOnDemand()) { router.pushUrl({ url: 'pages/LoginPage' }); return }
     const scope: number = this.sessionScope
     this.verifying = true
@@ -423,11 +423,12 @@ export struct ForumPage {
     return this.active && this.sessionActive && scope === this.sessionScope && scope === this.repo.sessionRevision()
   }
 
-  private loadContent(): boolean {
+  private loadContent(retryTransport: boolean = false): boolean {
     if (!this.isCurrentSession(this.sessionScope)) return false
     const key: string = this.sessionScope + '/' + this.selectedDivision + '/' + encodeURIComponent(this.activeKeyword) +
       '/' + this.sortOrder + '/' + this.beforeDate
     if (this.contentPendingKey === key && this.contentPendingGeneration === this.requestGeneration) return false
+    if (retryTransport) this.repo.retryFeedTransport?.()
     const generation: number = ++this.requestGeneration
     this.contentPendingKey = key; this.contentPendingGeneration = generation
     this.feedDirty = false
@@ -444,7 +445,8 @@ export struct ForumPage {
     this.campusLoginRequired = false
     this.verificationRequired = false
     if (this.activeKeyword.length > 0) {
-      this.repo.searchFloors(this.activeKeyword).then((floors: ForumFloor[]) => {
+      this.repo.searchFloors(this.activeKeyword, 0, Constant.POST_COUNT_PER_PAGE, false,
+        this.beforeDate).then((floors: ForumFloor[]) => {
         if (!this.isCurrentSession(scope) || generation !== this.requestGeneration) return
         this.presentContent(() => {
         this.preparingFeed = this.holes.length + this.searchResults.length === 0 && floors.length > 0
@@ -521,7 +523,8 @@ export struct ForumPage {
     this.loadingMore = true
     this.moreError = false
     if (this.activeKeyword.length > 0) {
-      this.repo.searchFloors(this.activeKeyword, this.searchFeed.offset).then((data: ForumFloor[]) => {
+      this.repo.searchFloors(this.activeKeyword, this.searchFeed.offset, Constant.POST_COUNT_PER_PAGE, false,
+        this.beforeDate).then((data: ForumFloor[]) => {
         if (!this.isCurrentSession(scope) || generation !== this.requestGeneration) return
         this.searchFeed.append(data, Constant.POST_COUNT_PER_PAGE)
         this.searchResults = this.searchFeed.floors.slice()

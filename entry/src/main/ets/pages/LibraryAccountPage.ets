@@ -151,11 +151,15 @@ export struct LibraryAccountPage {
   }
   private async commit(row: LibraryAccountItem): Promise<void> {
     if (this.pendingId) return
-    this.pendingId = row.id; const owner = this.owner, revision = this.revision
+    this.pendingId = row.id; const owner = this.owner
     try { if (this.kind === 'requests') await this.source.cancel(row.requestId); else await this.source.renew(row)
-      if (this.active && revision === this.revision && owner === this.source.owner()) this.load(true)
-    } catch (e) { if (this.active) DiagnosticNavigation.feedback(this.getUIContext(), e as Object, AppLanguage.text($r('app.string.library_action_failed'))) }
-    finally { this.pendingId = '' }
+      if (owner === this.source.owner()) {
+        if (this.active) {
+          this.loading = false; this.paging = false; this.load(true)
+        } else this.resumeRead = true
+      }
+    } catch (e) { if (this.active && owner === this.source.owner()) DiagnosticNavigation.feedback(this.getUIContext(), e as Object, AppLanguage.text($r('app.string.library_action_failed'))) }
+    finally { if (this.pendingId === row.id && owner === this.owner) this.pendingId = '' }
   }
   @Builder
   Card(row: LibraryAccountItem) {

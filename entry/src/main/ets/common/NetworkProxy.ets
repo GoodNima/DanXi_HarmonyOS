@@ -95,11 +95,23 @@ export class NetworkProxy {
   private static async commit(address: string): Promise<void> {
     const previous = NetworkProxy.active()
     await NetworkProxy.web(address)
-    try { await PreferencesUtil.getInstance().putString(NetworkProxy.KEY_ACTIVE, address) }
-    catch (e) { await NetworkProxy.web(previous); throw e as Error }
+    try { await NetworkProxy.savePreference(NetworkProxy.KEY_ACTIVE, address, previous) }
+    catch (e) {
+      await NetworkProxy.web(previous).catch(() => { console.warn('NetworkProxy: web route rollback failed') })
+      throw e as Error
+    }
     NetworkProxy.currentProxy = address
     AppStorage.setOrCreate<string>(NetworkProxy.KEY_ACTIVE, address)
     AppStorage.setOrCreate<string>('network_proxy_error', '')
+  }
+  private static async savePreference(key: string, value: string, previous: string): Promise<void> {
+    const prefs = PreferencesUtil.getInstance()
+    try { await prefs.putString(key, value) }
+    catch (e) {
+      // A failed flush can leave the new value in the native preference cache.
+      await prefs.putString(key, previous).catch(() => { console.warn('NetworkProxy: preference rollback flush failed') })
+      throw e as Error
+    }
   }
   static async add(value: string): Promise<void> {
     await NetworkProxy.init()
@@ -109,9 +121,10 @@ export class NetworkProxy {
       const saved = NetworkProxy.saved()
       if (saved.includes(parsed.address)) throw new Error('Proxy already exists')
       if (saved.length >= 32) throw new Error('Proxy address limit reached (32)')
+      const previous = JSON.stringify(saved)
       saved.push(parsed.address)
       const json = JSON.stringify(saved)
-      await PreferencesUtil.getInstance().putString(NetworkProxy.KEY_SAVED, json)
+      await NetworkProxy.savePreference(NetworkProxy.KEY_SAVED, json, previous)
       AppStorage.setOrCreate<string>(NetworkProxy.KEY_SAVED, json)
     })
   }
@@ -119,8 +132,9 @@ export class NetworkProxy {
     await NetworkProxy.init()
     await NetworkProxy.enqueue(async () => {
       if (NetworkProxy.active() === address) await NetworkProxy.commit('')
-      const json = JSON.stringify(NetworkProxy.saved().filter((row: string) => row !== address))
-      await PreferencesUtil.getInstance().putString(NetworkProxy.KEY_SAVED, json)
+      const saved = NetworkProxy.saved()
+      const json = JSON.stringify(saved.filter((row: string) => row !== address))
+      await NetworkProxy.savePreference(NetworkProxy.KEY_SAVED, json, JSON.stringify(saved))
       AppStorage.setOrCreate<string>(NetworkProxy.KEY_SAVED, json)
     })
   }

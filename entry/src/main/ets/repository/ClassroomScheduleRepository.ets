@@ -7,6 +7,7 @@ import { CampusCookies } from '../common/CampusCookies'
 import { Constant } from '../common/Constant'
 
 interface ClassroomDayCache { rooms: ScheduledClassroom[]; at: number }
+interface ClassroomDayFlight { task: Promise<ScheduledClassroom[]>; replacementRooms: ScheduledClassroom[] | undefined }
 export interface ClassroomScheduleSource {
   owner(): string
   read(building: string, day: string, force: boolean): Promise<ScheduledClassroom[]>
@@ -16,7 +17,7 @@ export interface ClassroomScheduleSource {
  * literal rows only when the page requires them. Search stays local. */
 export class ClassroomScheduleRepository {
   private static cache: Map<string, ClassroomDayCache> = new Map()
-  private static flights: Map<string, Promise<ScheduledClassroom[]>> = new Map()
+  private static flights: Map<string, ClassroomDayFlight> = new Map()
   static owner(): string { return AppState.getPerson().getStudentId() + '/' + String(AppState.isLoggedIn()) + '/' + CampusCookies.generation() }
   static async read(building: string, day: string, force: boolean = false, authorized: boolean = true): Promise<ScheduledClassroom[]> {
     building = ClassroomScheduleParser.normalizeBuilding(building)
@@ -27,14 +28,33 @@ export class ClassroomScheduleRepository {
     if (!force && cached !== undefined && Date.now() - cached.at < 120000) return cached.rooms
     const flightKey: string = key + '/' + authorized
     const flight = ClassroomScheduleRepository.flights.get(flightKey)
-    if (flight !== undefined) return flight
-    const task: Promise<ScheduledClassroom[]> = ClassroomScheduleRepository.fetch(building, day, authorized).then((rooms: ScheduledClassroom[]): ScheduledClassroom[] => {
-      if (owner !== ClassroomScheduleRepository.owner()) throw new Error('Classroom account changed')
-      ClassroomScheduleRepository.cache.set(key, { rooms: rooms, at: Date.now() })
-      while (ClassroomScheduleRepository.cache.size > 24) { const first: string | undefined = ClassroomScheduleRepository.cache.keys().next().value; if (first !== undefined) ClassroomScheduleRepository.cache.delete(first) }
-      return rooms
-    }).finally(() => { if (ClassroomScheduleRepository.flights.get(flightKey) === task) ClassroomScheduleRepository.flights.delete(flightKey) })
-    ClassroomScheduleRepository.flights.set(flightKey, task); return task
+    if (flight !== undefined) return flight.task
+    // The other policy can run independently. A newer success supplies the
+    // older caller's result too, so a late preview cannot publish stale rooms.
+    const older = ClassroomScheduleRepository.flights.get(key + '/' + !authorized)
+    const pending: ClassroomDayFlight = {
+      replacementRooms: undefined,
+      task: ClassroomScheduleRepository.fetch(building, day, authorized).then((rooms: ScheduledClassroom[]): ScheduledClassroom[] => {
+        if (owner !== ClassroomScheduleRepository.owner()) throw new Error('Classroom account changed')
+        if (pending.replacementRooms !== undefined) return pending.replacementRooms
+        if (older !== undefined) older.replacementRooms = rooms
+        ClassroomScheduleRepository.cache.set(key, { rooms: rooms, at: Date.now() })
+        if (ClassroomScheduleRepository.cache.size > 24) {
+          const first: string | undefined = ClassroomScheduleRepository.cache.keys().next().value
+          if (first !== undefined) ClassroomScheduleRepository.cache.delete(first)
+        }
+        return rooms
+      }, (error: Error): ScheduledClassroom[] => {
+        if (pending.replacementRooms !== undefined && owner === ClassroomScheduleRepository.owner()) {
+          return pending.replacementRooms
+        }
+        throw error
+      }).finally(() => {
+        if (ClassroomScheduleRepository.flights.get(flightKey) === pending) ClassroomScheduleRepository.flights.delete(flightKey)
+      })
+    }
+    ClassroomScheduleRepository.flights.set(flightKey, pending)
+    return pending.task
   }
   private static async fetch(building: string, day: string, authorized: boolean): Promise<ScheduledClassroom[]> {
     const fdu = FduRepository.getInstance()

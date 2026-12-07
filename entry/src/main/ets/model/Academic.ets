@@ -187,6 +187,8 @@ export interface Course {
   startUnit: number
   endUnit: number
   weekIndexes: number[]
+  // The original Sunday week mask from JWGL keeps saved hide/edit keys stable.
+  jwglWeekIndexes?: number[]
 }
 
 export interface CourseReview {
@@ -276,28 +278,4 @@ export class TimetableHelper {
     return day === 0 ? 7 : day
   }
 
-  /**
-   * Which teaching week `now` falls in, given the Monday that week 1 starts on.
-   *
-   * Upstream `TimeTable.now()` (lib/model/time_table.dart:161-182) returns
-   * `diff.inDays ~/ 7 + 1`. Returns 0 when the start date is unknown or `now`
-   * is before the semester — upstream yields a non-positive week in that case,
-   * which matches no course, so 0 keeps the same behaviour while being honest
-   * about the fact that there is no week.
-   */
-  static weekOf(startDateIso: string, now: Date): number {
-    if (startDateIso.length === 0) {
-      return 0
-    }
-    const startMs: number = Date.parse(startDateIso + 'T00:00:00')
-    if (isNaN(startMs)) {
-      return 0
-    }
-    const diffMs: number = now.getTime() - startMs
-    if (diffMs < 0) {
-      return 0
-    }
-    const weekMs: number = 7 * 24 * 60 * 60 * 1000
-    return Math.floor(diffMs / weekMs) + 1
-  }
 }

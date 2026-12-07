@@ -16,15 +16,13 @@ import { HttpError } from '../util/HttpUtil'
 
 export interface CampusLiveSource {
   detail(feature: string, force: boolean, campus: string): Promise<CampusLiveData>
-  history?(force: boolean, campus: string): Promise<CampusLiveData>
   owner(): string
 }
 
 export class DefaultCampusLiveSource implements CampusLiveSource {
   detail(feature: string, force: boolean, campus: string): Promise<CampusLiveData> {
-    return feature === 'electricity' ? CampusLiveServices.currentElectricity(force, campus) : CampusLiveServices.detail(feature, force, campus)
+    return CampusLiveServices.detail(feature, force, campus)
   }
-  history(force: boolean, campus: string): Promise<CampusLiveData> { return CampusLiveServices.detail('electricity', force, campus) }
   owner(): string { return CampusLiveServices.owner() }
 }
 
@@ -146,10 +144,6 @@ export class CampusLiveServices {
 
   static noticeDateLabel(value: string): string { return value.replace('T', ' ').replace(/(?:[+-]\d{2}:?\d{2}|Z)$/, '') }
 
-  static currentElectricity(force: boolean, campus: string): Promise<CampusLiveData> {
-    return CampusLiveServices.load('electricity', force, CampusPreference.normalize(campus), true, false)
-  }
-
   private static libraryProjection(data: CampusLiveData, campus: string): CampusLiveData {
     if (data.campus === campus) return data
     const projected = new CampusLiveData()
@@ -160,7 +154,7 @@ export class CampusLiveServices {
 
   static cachedElectricityPreview(): CampusLiveSummary | undefined {
     if (!AppState.isLoggedIn()) return undefined
-    const key: string = 'electricity:' + CampusPreference.current() + ':' + CampusLiveServices.owner() + ':current'
+    const key: string = 'electricity:' + CampusPreference.current() + ':' + CampusLiveServices.owner()
     const data: CampusLiveData | undefined = CampusLiveServices.cache.get(key)
     if (data === undefined || data.electricity === null || data.status !== 'ready' ||
       data.updatedAt <= 0 || Date.now() - data.updatedAt >= 600000) return undefined
@@ -173,21 +167,9 @@ export class CampusLiveServices {
     return result
   }
 
-  private static async load(feature: string, force: boolean, campus: string, authorized: boolean, includeHistory: boolean = true): Promise<CampusLiveData> {
+  private static async load(feature: string, force: boolean, campus: string, authorized: boolean): Promise<CampusLiveData> {
     if (!['developer_notice', 'dining', 'library', 'electricity'].includes(feature)) throw new Error('Unknown campus live feature')
-    // Passive home balance refreshes must not replace the separate history
-    // snapshot with an empty array or evict its last successful records.
-    if (feature === 'electricity' && !authorized) includeHistory = false
     const owner: string = CampusLiveServices.owner()
-    const fdu: FduRepository = FduRepository.getInstance()
-    // A verified detail is already the newest balance for this account.
-    // Passive previews may reuse it without probing session readiness again.
-    if (feature === 'electricity' && !force && !includeHistory) {
-      const current: CampusLiveData | undefined = CampusLiveServices.cache.get('electricity:' + campus + ':' + owner + ':current')
-      if (current !== undefined && current.electricity !== null && Date.now() - current.updatedAt < 600000) return current
-    }
-    const service: string = feature === 'electricity' ? CampusService.DORM : CampusService.MY_FUDAN
-    const cookies: string = fdu.cookiesFor(service)
     // A protected home card is never the trigger for MFA. Opening its detail is.
     if (!authorized && (feature === 'dining' || feature === 'electricity') && !AppState.isLoggedIn()) {
       const pending = new CampusLiveData(); pending.feature = feature; pending.campus = campus; pending.status = 'pending'; return pending
@@ -197,23 +179,22 @@ export class CampusLiveServices {
     // The public occupancy endpoint returns every library in one response.
     // Share its 60-second source snapshot across campus/account projections.
     const key: string = feature === 'library' ? 'library:public' :
-      feature + ':' + campus + ':' + (feature === 'developer_notice' ? 'public' : owner) + (includeHistory ? '' : ':current')
+      feature + ':' + campus + ':' + (feature === 'developer_notice' ? 'public' : owner)
     const cached: CampusLiveData | undefined = CampusLiveServices.cache.get(key)
-    if (!force && cached !== undefined && Date.now() - cached.updatedAt < (feature === 'electricity' ? 600000 : feature === 'library' ? 60000 : 300000) &&
-      (!includeHistory || !authorized || feature !== 'electricity' ||
-        (cached.historyError.length > 0 ? Date.now() - cached.updatedAt < 15000 :
-          cached.historyUpdatedAt > 0 && Date.now() - cached.historyUpdatedAt < 600000))) {
+    if (!force && cached !== undefined && Date.now() - cached.updatedAt < (feature === 'electricity' ? 600000 : feature === 'library' ? 60000 : 300000)) {
       return feature === 'library' ? CampusLiveServices.libraryProjection(cached, campus) : cached
     }
     // A verification route can install a new service cookie while the original
     // read is still pending. Its returning page joins that account's flight.
     const flightKey: string = feature === 'library' ? 'library:public' :
-      feature + ':' + campus + ':' + owner + ':' + String(authorized) + (includeHistory ? '' : ':current')
+      feature + ':' + campus + ':' + owner + ':' + String(authorized)
     const existing: Promise<CampusLiveData> | undefined = CampusLiveServices.flights.get(flightKey)
     if (existing !== undefined) {
       return feature === 'library' ? existing.then((data: CampusLiveData): CampusLiveData => CampusLiveServices.libraryProjection(data, campus)) : existing
     }
-    const task = CampusLiveServices.fetch(feature, campus, authorized, cookies, owner, force, includeHistory).then((data: CampusLiveData): CampusLiveData => {
+    const service: string = feature === 'electricity' ? CampusService.DORM : CampusService.MY_FUDAN
+    const cookies: string = FduRepository.getInstance().cookiesFor(service)
+    const task = CampusLiveServices.fetch(feature, campus, authorized, cookies, owner, force).then((data: CampusLiveData): CampusLiveData => {
       if (feature !== 'developer_notice' && feature !== 'library' && owner !== CampusLiveServices.owner()) throw new Error('Campus account changed')
       // Separate passive/detail reads can overlap. An older source result may
       // finish while the newer explicit read is still pending; let that caller
@@ -232,7 +213,7 @@ export class CampusLiveServices {
     } finally { if (CampusLiveServices.flights.get(flightKey) === task) CampusLiveServices.flights.delete(flightKey) }
   }
 
-  private static async fetch(feature: string, campus: string, authorized: boolean, cookies: string, owner: string, force: boolean, includeHistory: boolean = true): Promise<CampusLiveData> {
+  private static async fetch(feature: string, campus: string, authorized: boolean, cookies: string, owner: string, force: boolean): Promise<CampusLiveData> {
     const data = new CampusLiveData(); data.feature = feature; data.campus = campus
     const repository = new CampusLiveRepository(); const fdu = FduRepository.getInstance()
     if (feature === 'developer_notice') {
@@ -252,42 +233,11 @@ export class CampusLiveServices {
         data.diningReadVersion = snapshot.readVersion
       } catch (e) { if (e instanceof DiningOutsideMealTime) data.status = 'outside'; else throw e as Error }
     } else if (feature === 'electricity') {
-      if (authorized && includeHistory) {
-        // Opening history reuses the balance already read by this account.
-        // When cold, start independent balance/history reads together rather
-        // than serializing two service handshakes before showing usage.
-        const current = CampusLiveServices.cache.get('electricity:' + campus + ':' + owner + ':current')
-        const balance: Promise<void> = current?.electricity !== null && current?.electricity !== undefined &&
-          Date.now() - current.updatedAt < 600000 ? Promise.resolve().then(() => { data.electricity = current.electricity }) :
-          fdu.getDormElectricity(false).then(value => { data.electricity = value })
-        const history: Promise<void> = fdu.withService(CampusService.MY_FUDAN,
-          (session: string) => repository.electricityHistory(session, 0, 30,
-            (cookies, query) => fdu.recoverDormHistorySession(cookies, query))).then(rows => {
-            data.history = rows; data.historyUpdatedAt = Date.now()
-          }).catch((error: Object) => {
-            // A failed refresh must not erase readable records, and must not
-            // masquerade as a successful ten-minute cached history response.
-            const previous = CampusLiveServices.cache.get('electricity:' + campus + ':' + owner)
-            data.history = previous?.history ?? []; data.historyUpdatedAt = previous?.historyUpdatedAt ?? 0
-            data.historyFailure = error; data.historyError = CampusLiveServices.describe(error)
-          })
-        await Promise.all([balance, history])
-        if (owner !== CampusLiveServices.owner()) throw new Error('Campus account changed')
-        data.updatedAt = Date.now()
-        return data
-      }
       // Signed-in home previews can silently resume their existing ID session.
       // Share the account-scoped reader with details so stale service cookies
       // can resume through the existing ID jar without passwords or navigation.
-      data.electricity = await fdu.getDormElectricity(force && !includeHistory)
+      data.electricity = await fdu.getDormElectricity(force)
       if (owner !== CampusLiveServices.owner()) throw new Error('Campus account changed')
-      if (authorized && includeHistory) {
-        try {
-          data.history = await fdu.withService(CampusService.MY_FUDAN,
-            (session: string) => repository.electricityHistory(session, 0, 30,
-              (cookies, query) => fdu.recoverDormHistorySession(cookies, query)))
-        } catch (e) { data.historyFailure = e as Object; data.historyError = CampusLiveServices.describe(e as Object) }
-      }
     }
     if (data.updatedAt <= 0) data.updatedAt = Date.now()
     return data

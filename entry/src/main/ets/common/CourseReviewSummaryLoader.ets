@@ -26,9 +26,10 @@ export class CourseReviewSummaryLoader {
   private viewportAt: number = -80
   private readAt: number = -80
   private publishedAt: number = -80
-  private read: (id: number) => Promise<CourseReviewGroup>
+  private read: (id: number, expectedCount?: number) => Promise<CourseReviewGroup>
   private publish: (id: number, summary: CourseReviewSummary) => void
-  constructor(read: (id: number) => Promise<CourseReviewGroup>, publish: (id: number, summary: CourseReviewSummary) => void) {
+  constructor(read: (id: number, expectedCount?: number) => Promise<CourseReviewGroup>,
+    publish: (id: number, summary: CourseReviewSummary) => void) {
     this.read = read; this.publish = publish
   }
   reset(): void {
@@ -76,9 +77,17 @@ export class CourseReviewSummaryLoader {
     for (let index: number = start; index < end; index++) {
       const row = this.rows[index]; this.viewport.set(row.id, row)
       const cached = this.cache.get(row.id)
-      if (cached !== undefined) this.enqueuePublication(row.id, cached)
-      else if (row.summary.ready) this.enqueuePublication(row.id, row.summary)
-      else if (!this.pending.has(row.id) && !this.failed.has(row.id)) this.queue.push(row)
+      const count = row.summary.count
+      if (row.summary.ready) {
+        if (cached === row.summary) this.enqueuePublication(row.id, cached)
+        else this.remember(row)
+      } else if (cached !== undefined && (count === undefined || cached.count === count)) {
+        this.enqueuePublication(row.id, cached)
+      } else {
+        // The count is already usable even while the rating is still loading.
+        if (count !== undefined) this.enqueuePublication(row.id, row.summary)
+        if (!this.pending.has(row.id) && (!this.failed.has(row.id) || cached !== undefined)) this.queue.push(row)
+      }
     }
     for (const id of this.publications.keys()) if (!this.viewport.has(id)) this.publications.delete(id)
     this.pump()
@@ -92,16 +101,33 @@ export class CourseReviewSummaryLoader {
       const row = this.queue.shift() as CourseReviewGroup
       if (this.pending.has(row.id)) continue
       const revision: number = this.revision
+      const expectedCount = row.summary.count
+      const previous = this.cache.get(row.id)
+      let followUp: CourseReviewGroup | undefined = undefined
+      const accept = (count: number | undefined): boolean => {
+        const cached = this.cache.get(row.id)
+        if (cached !== undefined && cached.ready && cached !== previous) return false
+        const latest = this.latestRow(row.id)
+        if (latest === undefined || latest === row) return true
+        if (latest.summary.ready) return false
+        const currentCount = latest.summary.count
+        if (currentCount === undefined || currentCount === expectedCount || currentCount === count) return true
+        followUp = latest
+        return false
+      }
       this.running++; this.pending.add(row.id); this.readAt = Date.now()
-      this.read(row.id).then((group: CourseReviewGroup) => {
-        if (revision !== this.revision) return
+      this.read(row.id, expectedCount).then((group: CourseReviewGroup) => {
+        if (revision !== this.revision || !accept(group.summary.count)) return
         if (group.id !== row.id) { this.failure(row, new Error('Course review identifier mismatch')); return }
         if (!this.remember(group)) this.failure(row, new Error('Course review summary is incomplete'))
       }).catch((error: Object) => {
-        if (revision === this.revision) this.failure(row, error)
+        if (revision === this.revision && accept(undefined)) this.failure(row, error)
       }).finally(() => {
         this.running--
-        if (revision === this.revision) this.pending.delete(row.id)
+        if (revision === this.revision) {
+          this.pending.delete(row.id)
+          if (followUp !== undefined) this.queue.push(followUp)
+        }
         // Yield even for a memory-cache hit instead of chaining microtasks
         // across a whole viewport on the UI thread.
         this.schedulePump(0)
@@ -119,14 +145,14 @@ export class CourseReviewSummaryLoader {
     const start: number = Math.max(0, this.first)
     return Math.min(this.rows.length, Math.max(start + 4, Math.min(this.last + 3, start + 8)))
   }
-  private inLatestWindow(id: number): boolean {
+  private latestRow(id: number): CourseReviewGroup | undefined {
     for (let index: number = Math.max(0, this.first); index < this.windowEnd(); index++) {
-      if (this.rows[index].id === id) return true
+      if (this.rows[index].id === id) return this.rows[index]
     }
-    return false
+    return undefined
   }
   private enqueuePublication(id: number, value: CourseReviewSummary): void {
-    if (!this.enabled || !this.inLatestWindow(id)) return
+    if (!this.enabled || this.latestRow(id) === undefined) return
     const previous = this.published.get(id)
     if (previous !== undefined && previous.count === value.count && previous.level === value.level &&
       previous.ready === value.ready && previous.error === value.error && this.publishedCourseCounts.get(id) === this.latestCourseCount(id)) return
@@ -140,7 +166,7 @@ export class CourseReviewSummaryLoader {
       this.publishTimer = -1
       if (!this.enabled) return
       for (const id of this.publications.keys()) {
-        if (!this.inLatestWindow(id)) { this.publications.delete(id); continue }
+        if (this.latestRow(id) === undefined) { this.publications.delete(id); continue }
         const value = this.publications.get(id) as CourseReviewSummary
         this.publications.delete(id); this.published.set(id, value); this.publishedCourseCounts.set(id, this.latestCourseCount(id))
         while (this.published.size > 128) {
@@ -158,11 +184,8 @@ export class CourseReviewSummaryLoader {
     this.pumpTimer = setTimeout(() => { this.pumpTimer = -1; this.pump() }, Math.max(0, delay))
   }
   private latestCourseCount(id: number): number | undefined {
-    for (let index: number = Math.max(0, this.first); index < this.windowEnd(); index++) {
-      const row = this.rows[index]
-      if (row.id === id) return row.courseCount ?? (row.courses.length > 0 ? row.courses.length : undefined)
-    }
-    return undefined
+    const row = this.latestRow(id)
+    return row?.courseCount ?? (row !== undefined && row.courses.length > 0 ? row.courses.length : undefined)
   }
   private trimCache(): void {
     while (this.cache.size > 128) {

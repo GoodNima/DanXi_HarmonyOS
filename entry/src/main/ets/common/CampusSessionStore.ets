@@ -11,6 +11,21 @@ interface CampusSessionEnvelope {
   ciphertext: string
 }
 
+export interface SavedCampusSession {
+  service: string
+  cookies: string
+}
+
+export interface CampusServiceSnapshot {
+  mainCookies: string
+  sessions: SavedCampusSession[]
+}
+
+interface CampusSessionPayload {
+  cookies: webview.WebHttpCookie[]
+  services: CampusServiceSnapshot
+}
+
 /** Account-bound cookie snapshots. Asset Store protects the AES key; only
  * authenticated ciphertext is written to Preferences, without a password. */
 export class CampusSessionStore {
@@ -25,24 +40,30 @@ export class CampusSessionStore {
     return 'secureSnapshot=' + CampusSessionStore.loadState + '; secureCode=' + String(CampusSessionStore.loadCode)
   }
 
-  static save(owner: string, cookies: webview.WebHttpCookie[]): Promise<void> {
+  static save(owner: string, cookies: webview.WebHttpCookie[], services?: CampusServiceSnapshot): Promise<void> {
     if (!owner) return Promise.resolve()
     // Freeze the browser result before joining the storage queue.
-    const plaintext: string = JSON.stringify(cookies)
+    const payload: CampusSessionPayload | webview.WebHttpCookie[] = services === undefined ?
+      cookies : { cookies: cookies, services: services }
+    const plaintext: string = JSON.stringify(payload)
     return CampusSessionStore.serial<void>(() => CampusSessionStore.saveOnce(owner, plaintext))
   }
 
-  static load(owner: string): Promise<webview.WebHttpCookie[]> {
+  static load(owner: string, onServices?: (services: CampusServiceSnapshot) => void): Promise<webview.WebHttpCookie[]> {
     if (!owner) return Promise.resolve([])
-    return CampusSessionStore.serial<webview.WebHttpCookie[]>(() => CampusSessionStore.loadOnce(owner))
+    return CampusSessionStore.serial<webview.WebHttpCookie[]>(() => CampusSessionStore.loadOnce(owner, onServices))
   }
 
   static clear(): Promise<void> {
     return CampusSessionStore.serial<void>(async (): Promise<void> => {
-      // Remove the ciphertext first, including when the secure key is locked.
-      await PreferencesUtil.getInstance().remove(CampusSessionStore.STORAGE_KEY)
+      // Try both sides. An unreadable key must not keep the ciphertext, and a
+      // failed ciphertext deletion must not keep the old decrypting key.
+      let failure: Error | undefined
+      try { await PreferencesUtil.getInstance().remove(CampusSessionStore.STORAGE_KEY) }
+      catch (e) { failure = e as Error }
       try { await asset.remove(CampusSessionStore.keyQuery()) }
-      catch (e) { if ((e as BusinessError).code !== asset.ErrorCode.NOT_FOUND) throw e as Error }
+      catch (e) { if ((e as BusinessError).code !== asset.ErrorCode.NOT_FOUND && failure === undefined) failure = e as Error }
+      if (failure !== undefined) throw failure
     })
   }
 
@@ -106,7 +127,8 @@ export class CampusSessionStore {
     } finally { plain.fill(0); key.clearMem() }
   }
 
-  private static async loadOnce(owner: string): Promise<webview.WebHttpCookie[]> {
+  private static async loadOnce(owner: string,
+    onServices?: (services: CampusServiceSnapshot) => void): Promise<webview.WebHttpCookie[]> {
     let key: cryptoFramework.SymKey | null = null
     let plaintext: Uint8Array | null = null
     try {
@@ -127,7 +149,12 @@ export class CampusSessionStore {
         CampusSessionStore.params(owner, iv, encrypted.slice(encrypted.length - 16)))
       const decoded: cryptoFramework.DataBlob = await cipher.doFinal({ data: encrypted.slice(0, encrypted.length - 16) })
       plaintext = decoded.data
-      const cookies = JSON.parse(new util.TextDecoder().decodeToString(plaintext)) as webview.WebHttpCookie[]
+      const payload = JSON.parse(new util.TextDecoder().decodeToString(plaintext)) as CampusSessionPayload | webview.WebHttpCookie[]
+      const cookies = Array.isArray(payload) ? payload : payload?.cookies
+      if (!Array.isArray(payload) && payload?.services !== undefined &&
+        typeof payload.services?.mainCookies === 'string' && Array.isArray(payload.services.sessions)) {
+        onServices?.(payload.services)
+      }
       CampusSessionStore.loadState = Array.isArray(cookies) ? 'loaded' : 'invalid-payload'
       return Array.isArray(cookies) ? cookies : []
     } catch (e) {

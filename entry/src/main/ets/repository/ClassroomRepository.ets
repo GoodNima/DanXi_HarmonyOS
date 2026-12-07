@@ -121,12 +121,12 @@ export class ClassroomRepository {
   static parse(status: string, html: string, building: string, day: string = ''): EmptyClassroom[] {
     const match = /"status"\s*:\s*(\[[\s\S]*?\])/.exec(status)
     if (match === null) throw new Error('未取得空教室数据，请检查校园网或重新登录 WebVPN')
-    const rooms = parseObjectArray(match[1])
+    const rooms = parseObjectArray(match[1], true)
     const result: EmptyClassroom[] = []
     for (let i = 0; i < rooms.length; i++) {
       const id = jsonString(rooms[i], 'id')
       const name = jsonString(rooms[i], 'room')
-      if (!id || !name) continue
+      if (!id || !name) throw new Error('空教室页面结构变化，请稍后重试')
       const start = html.indexOf('"c' + id + '"')
       const nextId = i + 1 < rooms.length ? jsonString(rooms[i + 1], 'id') : ''
       const end = nextId ? html.indexOf('"r' + nextId + '"', start + 1) : html.indexOf('innerHTML', start + 1)

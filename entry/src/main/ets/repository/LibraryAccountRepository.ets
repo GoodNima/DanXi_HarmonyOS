@@ -286,7 +286,14 @@ export class LibraryAccountRepository implements LibraryAccountSource {
     const task = LibraryAccountSession.data(path, payload).then((body: string): string => {
       if (owner !== this.owner()) throw new Error('Library account changed')
       if (validate !== undefined) validate(body)
-      LibraryAccountRepository.cache.set(key, { body, at: Date.now() }); while (LibraryAccountRepository.cache.size > 32) { const first: string | undefined = LibraryAccountRepository.cache.keys().next().value; if (first !== undefined) LibraryAccountRepository.cache.delete(first) } return body
+      if (LibraryAccountRepository.flights.get(key) === task) {
+        LibraryAccountRepository.cache.set(key, { body, at: Date.now() })
+        while (LibraryAccountRepository.cache.size > 32) {
+          const first: string | undefined = LibraryAccountRepository.cache.keys().next().value
+          if (first !== undefined) LibraryAccountRepository.cache.delete(first)
+        }
+      }
+      return body
     }).finally(() => { if (LibraryAccountRepository.flights.get(key) === task) LibraryAccountRepository.flights.delete(key) })
     LibraryAccountRepository.flights.set(key, task); return task
   }
@@ -310,7 +317,12 @@ export class LibraryAccountRepository implements LibraryAccountSource {
   }
   private mutate(key: string, operation: () => Promise<void>): Promise<void> {
     const owner = this.owner(), id = owner + '/' + key, joined = LibraryAccountRepository.mutations.get(id); if (joined !== undefined) return joined
-    const task = operation().then(() => { if (owner !== this.owner()) throw new Error('Library account changed'); LibraryAccountRepository.cache.clear() })
+    const task = operation().then(() => {
+      if (owner !== this.owner()) throw new Error('Library account changed')
+      LibraryAccountRepository.cache.clear()
+      // A post-write refresh must start a new read. Detached reads cannot save.
+      LibraryAccountRepository.flights.clear()
+    })
       .finally(() => { if (LibraryAccountRepository.mutations.get(id) === task) LibraryAccountRepository.mutations.delete(id) })
     LibraryAccountRepository.mutations.set(id, task); return task
   }

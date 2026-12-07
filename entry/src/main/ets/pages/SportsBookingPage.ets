@@ -250,9 +250,14 @@ export struct SportsBookingPage {
     const fields: BookingCollected[] = this.detail.fields.map((field: BookingField): BookingCollected => ({ name: field.name, value: this.values[field.name] ?? '', type: field.type, verify: field.verifyType }))
     if (fields.some((field: BookingCollected) => field.verify === 'required' && !field.value.trim())) { this.sheetError = AppLanguage.text($r('app.string.booking_required')); return }
     const value: BookingLaunch = { group: this.detail.id, resources: this.calendar.resource.map(row => row.id), date: this.day, period: this.period.id, number: this.number, fields }
-    this.sheetBusy = true; const owner = this.owner
+    this.sheetBusy = true; const owner = this.owner, lifetime = this.lifetime
     try { await this.source.launch(value)
-      if (this.active && owner === this.source.owner()) { this.sheet = false; this.load(true); this.getUIContext().getPromptAction().showToast({ message: AppLanguage.text($r('app.string.booking_success')) }) }
+      if (lifetime === this.lifetime && owner === this.source.owner() && this.view === 'detail' &&
+        this.detail.id === value.group && this.day === value.date) {
+        if (this.active) this.sheet = false
+        this.refreshAfterMutation()
+        if (this.active) this.getUIContext().getPromptAction().showToast({ message: AppLanguage.text($r('app.string.booking_success')) })
+      }
     } catch (e) { if (this.active) this.sheetError = ErrorDiagnostics.message(e as Object) }
     finally { this.sheetBusy = false }
   }
@@ -279,10 +284,18 @@ export struct SportsBookingPage {
   }
   private async cancel(row: BookingAppointment): Promise<void> {
     if (this.cancellation) return
-    this.cancellation = row.id; const owner = this.owner
-    try { await this.source.cancel(row.id, row.periods.filter(period => SportsBooking.boolean(period.can_cancel)).map(period => period.detail_id)); if (this.active && owner === this.source.owner()) this.load(true) }
+    this.cancellation = row.id; const owner = this.owner, lifetime = this.lifetime
+    try { await this.source.cancel(row.id, row.periods.filter(period => SportsBooking.boolean(period.can_cancel)).map(period => period.detail_id))
+      if (lifetime === this.lifetime && owner === this.source.owner() && this.view === 'appointments') this.refreshAfterMutation()
+    }
     catch (e) { if (this.active) DiagnosticNavigation.feedback(this.getUIContext(), e as Object, AppLanguage.text($r('app.string.booking_action_failed'))) }
     finally { this.cancellation = 0 }
+  }
+  private refreshAfterMutation(): void {
+    if (this.pendingView) return
+    if (!this.active) { this.resume = true; return }
+    this.loading = false; this.paging = false
+    this.load(true)
   }
   private openWeb(): void { this.webUrl = SportsBooking.page(this.detail.id); this.sheet = false; setTimeout(() => {
     this.webSheetTransition.open(() => { if (this.active) this.webSheet = true }, () => this.getUIContext())

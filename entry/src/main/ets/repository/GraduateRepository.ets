@@ -2,10 +2,10 @@
  * Graduate scores and course selection use different services from fdjwgl.
  */
 import { HttpUtil } from '../util/HttpUtil'
-import { Course, CourseGrade, TimeTableEntry, TimetableHelper } from '../model/Academic'
+import { Course, CourseGrade } from '../model/Academic'
 import { parseObject, jsonObject, jsonArray, jsonString } from '../model/Forum'
-import { AcademicAccount } from '../common/AcademicAccount'
 import { GraduateHistory } from '../model/GraduateHistory'
+import { TimetableSchedule } from '../model/TimetableSchedule'
 
 function display(row: Record<string, Object>, key: string): string {
   const value = row[key]
@@ -37,6 +37,9 @@ export class GraduateRepository {
       throw new Error('研究生成绩数据未返回，请重新加载')
     }
     return jsonArray(scores, 'rows').map((raw: Object): CourseGrade => {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('研究生成绩返回了无效记录，请重新加载')
+      }
       const row = raw as Record<string, Object>
       return { courseId: display(row, 'KCDM'), courseName: display(row, 'KCMC'), type: display(row, 'KCLBMC'),
         level: display(row, 'CJ'), gradePoint: display(row, 'JDZ'), credit: display(row, 'XF'), semester: '' }
@@ -46,23 +49,37 @@ export class GraduateRepository {
   static parseCourses(body: string): Course[] {
     const data = parseObject(body)
     if (!Array.isArray(data['results'])) throw new Error('研究生课表未返回课程数据，请重试或切换选课入口')
-    const rows = jsonArray(data, 'results')
-    // The iOS contract explicitly excludes non-current rows without ZCBH.
-    return rows.filter((raw: Object) => display(raw as Record<string, Object>, 'ZCBH').length > 0)
-      .map((raw: Object, index: number): Course => {
+    const courses: Course[] = []
+    for (const raw of jsonArray(data, 'results')) {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('研究生课表返回了无效记录，请重试')
+      }
       const row = raw as Record<string, Object>
-      const weeks: number[] = []
+      // The iOS contract explicitly excludes non-current rows without ZCBH.
+      const value = row['ZCBH']
+      if (value === undefined || value === null || value === '') continue
       const mask = display(row, 'ZCBH')
+      if (!/^[01]+$/.test(mask)) throw new Error('研究生课表字段不完整，请重试')
+      const weeks: number[] = []
       for (let bit = 0; bit < mask.length; bit++) if (mask.charAt(bit) === '1') weeks.push(bit + 1)
-      const day = Number(row['XQ'])
-      const unit = Number(row['KSJCDM'])
-      if (!display(row, 'KCMC') || day < 1 || day > 7 || !Number.isInteger(day) ||
-        !Number.isInteger(unit) || unit < 1 || !/^[01]+$/.test(mask)) throw new Error('研究生课表字段不完整，请重试')
+      const unit = Number(display(row, 'KSJCDM'))
+      const teacher = display(row, 'JSXM')
       const classCode: string = display(row, 'BJDM').trim()
-      return { id: String(index), code: display(row, 'KCDM') || (classCode.length > 10 ? classCode.slice(10) : ''), name: display(row, 'KCMC'),
-        teachers: display(row, 'JSXM') ? [display(row, 'JSXM')] : [], room: display(row, 'JASMC'),
-        weekday: day, startUnit: unit, endUnit: unit, weekIndexes: weeks }
-    })
+      const course: Course = {
+        id: String(courses.length),
+        code: display(row, 'KCDM') || (classCode.length > 10 ? classCode.slice(10) : ''),
+        name: display(row, 'KCMC'),
+        teachers: teacher ? [teacher] : [],
+        room: display(row, 'JASMC'),
+        weekday: Number(display(row, 'XQ')),
+        startUnit: unit,
+        endUnit: unit,
+        weekIndexes: weeks
+      }
+      if (!TimetableSchedule.valid(course, true)) throw new Error('研究生课表字段不完整，请重试')
+      courses.push(course)
+    }
+    return courses
   }
 
   static async scores(cookies: string): Promise<CourseGrade[]> {
@@ -75,15 +92,5 @@ export class GraduateRepository {
     const response = await HttpUtil.getInstance().get(host + GraduateRepository.TIMETABLE_PATH + '?_=' + Date.now(),
       undefined, { 'Cookie': cookies, 'Referer': host + '/wsxk' })
     return GraduateRepository.parseCourses(response.data)
-  }
-
-  static async entries(courses: Course[], week: number): Promise<TimeTableEntry[]> {
-    const targetWeek = week > 0 ? week : TimetableHelper.weekOf(await AcademicAccount.semesterStart(), new Date())
-    return courses.filter((course: Course) => targetWeek <= 0 || course.weekIndexes.includes(targetWeek))
-      .map((course: Course): TimeTableEntry => ({
-        courseName: course.name, teacher: course.teachers.join('、'), location: course.room,
-        weekday: course.weekday, startSection: course.startUnit, endSection: course.endUnit,
-        weeks: course.weekIndexes, color: '#4A90D9'
-      }))
   }
 }

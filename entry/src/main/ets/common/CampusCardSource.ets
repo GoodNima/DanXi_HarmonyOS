@@ -14,7 +14,7 @@ export interface CampusCardSource {
     onProgress: (page: number, total: number) => void): Promise<CardInfo>
 }
 export class DefaultCampusCardSource implements CampusCardSource {
-  owner(): string { const person = AppState.getPerson(); return person.getStudentId() + ':' + person.getToken() }
+  owner(): string { const person = AppState.getPerson(); return person.getStudentId() + ':' + person.sessionScope() }
   canVerify(): boolean { return FduRepository.getInstance().canLoginOnDemand() }
   needsVerification(): boolean { return FduRepository.getInstance().needsVerification(CampusService.ECARD) }
   verify(): Promise<string> { return FduRepository.getInstance().verifyService(CampusService.ECARD) }

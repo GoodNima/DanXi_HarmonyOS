@@ -58,6 +58,7 @@ export struct SettingsPage {
   private profileReadScope: number = -1
   private profileReadAt: number = 0
   private profileRetryAt: number = 0
+  private webVpnWrites: Promise<void> = Promise.resolve()
   private identityGeneration: number = 0
   private identityScope: string = ''
   private identityLoading: boolean = false
@@ -164,7 +165,18 @@ export struct SettingsPage {
     finally { this.savingChoice = false }
   }
   private async saveWebVpn(value: boolean): Promise<void> {
-    try { await PreferencesUtil.getInstance().putBoolean(Constant.KEY_USE_WEBVPN, value); this.useWebVpn = value }
+    const write = this.webVpnWrites.then(async (): Promise<void> => {
+      const prefs = PreferencesUtil.getInstance()
+      const previous = this.useWebVpn
+      try { await prefs.putBoolean(Constant.KEY_USE_WEBVPN, value) }
+      catch (e) {
+        await prefs.putBoolean(Constant.KEY_USE_WEBVPN, previous).catch(() => { console.warn('WebVPN: preference rollback flush failed') })
+        throw e as Error
+      }
+      this.useWebVpn = value
+    })
+    this.webVpnWrites = write.catch(() => {})
+    try { await write }
     catch (e) { DiagnosticNavigation.feedback(this.getUIContext(), e as Object, AppLanguage.text($r('app.string.webvpn_save_failed'))) }
   }
   private async selectAccount(group: string): Promise<void> {

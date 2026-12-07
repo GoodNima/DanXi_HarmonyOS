@@ -5,10 +5,12 @@ export interface ForumPageRepository {
   restoreSession(): Promise<boolean>
   sessionRevision(): number
   peekCachedDivisions(): ForumDivision[]
+  retryFeedTransport?(): void
   getMe(force?: boolean): Promise<ForumUser>
   getDivisions(force?: boolean): Promise<ForumDivision[]>
   getHomepageHoles(startTimeMs: number, size?: number, order?: string): Promise<ForumHole[]>
   getDivisionHoles(startTimeMs: number, divisionId: number, tag: string, length?: number,
     order?: string): Promise<ForumHole[]>
-  searchFloors(keyword: string, offset?: number, size?: number, accurate?: boolean): Promise<ForumFloor[]>
+  searchFloors(keyword: string, offset?: number, size?: number, accurate?: boolean,
+    beforeDateMs?: number): Promise<ForumFloor[]>
 }

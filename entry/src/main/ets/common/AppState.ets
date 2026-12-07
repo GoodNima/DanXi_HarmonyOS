@@ -33,33 +33,48 @@ export class AppState {
    * Initialize app state from preferences.
    */
   static async init(): Promise<void> {
-    await AcademicCalendar.init()
-    await CampusPreference.init()
-    await ForumPreferences.init()
+    const prefs = PreferencesUtil.getInstance()
     // Restore the guest flag from disk. This used to be hard-reset to false on
     // every launch, so a returning guest was always bounced to the login page.
-    const isGuest: boolean = await PreferencesUtil.getInstance().getBoolean(Constant.KEY_IS_GUEST, false)
+    const isGuest: boolean = await prefs.getBoolean(Constant.KEY_IS_GUEST, false).catch(() => false)
     AppStorage.setOrCreate<boolean>(AppState.KEY_IS_GUEST, isGuest)
-    const personJson = await PreferencesUtil.getInstance().getString(Constant.KEY_USER_INFO, '')
+    const personJson = await prefs.getString(Constant.KEY_USER_INFO, '')
     if (personJson) {
       const person = Person.fromJson(personJson)
-      await FduRepository.getInstance().restoreSession(person)
-      AppStorage.setOrCreate<boolean>(AppState.KEY_IS_LOGGED_IN, person.isLoggedIn())
-      AppStorage.setOrCreate<string>(AppState.KEY_PERSON, personJson)
+      const epoch = AppState.accountEpoch
+      const migrated = await FduRepository.getInstance().restoreSession(person)
+      const profile = person.toJson()
+      if (migrated && person.getToken()) {
+        await AppState.writeAccount(async (): Promise<void> => {
+          if (epoch !== AppState.accountEpoch) return
+          try { await prefs.putString(Constant.KEY_USER_INFO, profile) } catch (e) {}
+        })
+      }
+      if (epoch === AppState.accountEpoch) {
+        AppStorage.setOrCreate<boolean>(AppState.KEY_IS_LOGGED_IN, person.isLoggedIn())
+        AppStorage.setOrCreate<string>(AppState.KEY_PERSON, profile)
+      }
     } else {
       AppStorage.setOrCreate<boolean>(AppState.KEY_IS_LOGGED_IN, false)
       AppStorage.setOrCreate<string>(AppState.KEY_PERSON, '')
     }
 
-    const themeMode = await PreferencesUtil.getInstance().getString(Constant.KEY_THEME_MODE, 'system')
-    AppStorage.setOrCreate<string>(AppState.KEY_THEME_MODE, themeMode)
-    AppStorage.setOrCreate<boolean>(Constant.KEY_USE_WEBVPN,
-      await PreferencesUtil.getInstance().getBoolean(Constant.KEY_USE_WEBVPN, true))
-    const foldMode = await PreferencesUtil.getInstance().getString(Constant.KEY_FORUM_FOLD_BEHAVIOR, 'fold')
-    AppStorage.setOrCreate<string>(Constant.KEY_FORUM_FOLD_BEHAVIOR, ForumPresentation.foldMode(foldMode))
-
-    const orderJson = await PreferencesUtil.getInstance().getString(Constant.KEY_DASHBOARD_ORDER, '')
-    AppStorage.setOrCreate<string>(AppState.KEY_DASHBOARD_ORDER, JSON.stringify(CampusLayout.parse(orderJson)))
+    // Optional preference reads and migrations cannot prevent account restore.
+    await Promise.allSettled([
+      AcademicCalendar.init(), CampusPreference.init(), ForumPreferences.init(),
+      prefs.getString(Constant.KEY_THEME_MODE, 'system').then((value: string): void => {
+        AppStorage.setOrCreate<string>(AppState.KEY_THEME_MODE, value)
+      }),
+      prefs.getBoolean(Constant.KEY_USE_WEBVPN, true).then((value: boolean): void => {
+        AppStorage.setOrCreate<boolean>(Constant.KEY_USE_WEBVPN, value)
+      }),
+      prefs.getString(Constant.KEY_FORUM_FOLD_BEHAVIOR, 'fold').then((value: string): void => {
+        AppStorage.setOrCreate<string>(Constant.KEY_FORUM_FOLD_BEHAVIOR, ForumPresentation.foldMode(value))
+      }),
+      prefs.getString(Constant.KEY_DASHBOARD_ORDER, '').then((value: string): void => {
+        AppStorage.setOrCreate<string>(AppState.KEY_DASHBOARD_ORDER, JSON.stringify(CampusLayout.parse(value)))
+      })
+    ])
   }
 
   /**
@@ -112,7 +127,7 @@ export class AppState {
     AppStorage.setOrCreate<boolean>(AppState.KEY_IS_GUEST, true)
     AppStorage.setOrCreate<boolean>(AppState.KEY_IS_LOGGED_IN, false)
     AppStorage.setOrCreate<string>(AppState.KEY_PERSON, '')
-    await AppState.writeAccount(() => PreferencesUtil.getInstance().remove(Constant.KEY_USER_INFO))
+    await AppState.writeAccount(() => AppState.clearSavedPerson())
     // Persist, otherwise the flag dies with the process (see init()).
     await PreferencesUtil.getInstance().putBoolean(Constant.KEY_IS_GUEST, true)
   }
@@ -132,6 +147,15 @@ export class AppState {
     await PreferencesUtil.getInstance().putBoolean(Constant.KEY_IS_GUEST, false)
   }
 
+  private static async clearSavedPerson(): Promise<void> {
+    const prefs = PreferencesUtil.getInstance()
+    try { await prefs.remove(Constant.KEY_USER_INFO) }
+    catch (error) {
+      // A failed key deletion must not revive the last account after restart.
+      await prefs.putString(Constant.KEY_USER_INFO, '')
+    }
+  }
+
   /**
    * Logout and clear state.
    */
@@ -142,10 +166,29 @@ export class AppState {
     AppStorage.setOrCreate<string>(AppState.KEY_PERSON, '')
     AppStorage.setOrCreate<boolean>(AppState.KEY_IS_LOGGED_IN, false)
     AppStorage.setOrCreate<boolean>(AppState.KEY_IS_GUEST, false)
-    await ForumRepository.getInstance().forgetSession()
-    await AppState.writeAccount(() => PreferencesUtil.getInstance().remove(Constant.KEY_USER_INFO))
-    await PreferencesUtil.getInstance().remove(Constant.KEY_LOGIN_TOKEN)
-    await PreferencesUtil.getInstance().putBoolean(Constant.KEY_IS_GUEST, false)
+    // Reserve the campus write before awaiting forum persistence. A later login
+    // must save after this logout, even when the forum cache is slow or fails.
+    const campusCleanup = AppState.writeAccount(async (): Promise<void> => {
+      const prefs = PreferencesUtil.getInstance()
+      const writes: Array<() => Promise<void>> = [
+        () => AppState.clearSavedPerson(),
+        () => prefs.remove(Constant.KEY_LOGIN_TOKEN),
+        () => prefs.putBoolean(Constant.KEY_IS_GUEST, false),
+      ]
+      let failure: Error | undefined
+      for (const write of writes) {
+        try { await write() } catch (e) { if (failure === undefined) failure = e as Error }
+      }
+      if (failure !== undefined) throw failure
+    })
+    let campusFailure: Error | undefined
+    let forumFailure: Error | undefined
+    await Promise.all([
+      campusCleanup.catch((error: Error): void => { campusFailure = error }),
+      ForumRepository.getInstance().forgetSession().catch((error: Error): void => { forumFailure = error }),
+    ])
+    const failure = campusFailure ?? forumFailure
+    if (failure !== undefined) throw failure
   }
 
   /**

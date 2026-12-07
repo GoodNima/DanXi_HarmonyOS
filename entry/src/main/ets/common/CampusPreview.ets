@@ -169,6 +169,14 @@ export class CampusPreviewStore {
  * explicit verification action can open an authentication window. */
 export class DefaultCampusPreviewSource implements CampusPreviewSource {
   cached(id: string): Promise<CampusPreview | undefined> {
+    if (id === 'sports') {
+      const summary = CampusUtilities.sportsPreview()
+      if (!summary.updatedAt) return Promise.resolve(undefined)
+      const row = new CampusPreview()
+      row.id = id; row.value = summary.value; row.description = summary.description
+      row.secondary = summary.secondary; row.updatedAt = summary.updatedAt
+      return Promise.resolve(row)
+    }
     if (id !== 'electricity') return CampusPreviewStore.cached(id)
     const summary = CampusLiveServices.cachedElectricityPreview()
     if (summary === undefined) return Promise.resolve(undefined)
@@ -268,10 +276,11 @@ export class DefaultCampusPreviewSource implements CampusPreviewSource {
       // prompt rather than claiming that the official timetable is empty.
       if (snapshot === undefined && displayed.length === 0) return DefaultCampusPreviewSource.pending(id)
       const now: Date = new Date()
-      const week = TeachingCalendar.week(AcademicCalendar.manual() ? AcademicCalendar.start() :
-        semester.startDate || AcademicCalendar.start(), now)
+      const manual = AcademicCalendar.manual() ? AcademicCalendar.start() : ''
+      const start = manual || semester.startDate || AcademicCalendar.start()
+      const week = TeachingCalendar.week(start, now)
       const courses = displayed.filter(course =>
-        course.weekday === (now.getDay() || 7) && (week <= 0 || course.weekIndexes.includes(week)))
+        course.weekday === (now.getDay() || 7) && (!start || (week > 0 && course.weekIndexes.includes(week))))
         .sort((a, b) => a.startUnit - b.startUnit)
       row.value = courses[0]?.name ?? AppLanguage.text($r('app.string.ui_no_classes_today'))
       row.description = courses.slice(0, 3).map(course => String(course.startUnit) + '–' + String(course.endUnit) +

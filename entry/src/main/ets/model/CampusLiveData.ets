@@ -46,12 +46,6 @@ export class LibraryVisitors {
   ratio(): number { return this.capacity > 0 ? Number(this.visitors) / this.capacity : 0 }
 }
 
-export class ElectricityUsage {
-  dormName: string = ''
-  date: string = ''
-  amount: string = ''
-}
-
 export class CampusLiveData {
   feature: string = ''
   campus: string = ''
@@ -59,12 +53,8 @@ export class CampusLiveData {
   diningCampuses: DiningCampusData[] = []
   libraries: LibraryVisitors[] = []
   electricity: ElectricityInfo | null = null
-  history: ElectricityUsage[] = []
-  historyUpdatedAt: number = 0
   notices: DeveloperNotice[] = []
   updatedAt: number = 0
-  historyError: string = ''
-  historyFailure: Object | null = null
   status: string = 'ready'
   diningReadVersion: number = 0
 }

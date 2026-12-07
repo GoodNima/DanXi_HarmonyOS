@@ -10,8 +10,8 @@
  * Deliberate oddity: the server key is `anonyname` (lib/model/forum/floor.dart:31),
  * one 'n' in the middle. It is NOT a typo in this port.
  *
- * The API is loosely typed — any field may be missing or null — so every parse
- * coerces with a fallback instead of throwing.
+ * Field decoders tolerate absent or null metadata. Paged response decoders
+ * additionally require valid row shapes, identifiers and cursors.
  */
 
 // ──────────────────────────── JSON coercion helpers ────────────────────────────
@@ -58,26 +58,28 @@ export function parseObject(text: string): Record<string, Object> {
   return parsed as Record<string, Object>
 }
 
-/** JSON.parse that guarantees a top-level object array. Non-objects are skipped. */
-export function parseObjectArray(text: string): Record<string, Object>[] {
+/** Strict pages preserve the server row count by rejecting a malformed row. */
+export function parseObjectArray(text: string, strict: boolean = false): Record<string, Object>[] {
   const parsed = JSON.parse(text) as Object
   const out: Record<string, Object>[] = []
-  if (!Array.isArray(parsed)) return out
+  if (!Array.isArray(parsed)) {
+    if (strict) throw new Error('服务器返回了非预期的响应格式')
+    return out
+  }
   const items = parsed as Object[]
   for (const item of items) {
-    if (isPlainObject(item)) out.push(item as Record<string, Object>)
+    if (isPlainObject(item)) {
+      out.push(item as Record<string, Object>)
+    } else if (strict) {
+      throw new Error('服务器返回了非预期的响应格式')
+    }
   }
   return out
 }
 
-/**
- * Parse a `{code, message, data}` envelope.
- * Only /holes/{id}/summary uses this shape upstream (ai_summary.dart:24-44);
- * every other endpoint returns a bare object or array.
- */
-export function parseEnvelope(text: string): Object | null {
-  const parsed = parseObject(text)
-  return parsed['data']
+/** IDs in paged responses identify stored rows. Zero is used by local placeholders. */
+export function requirePageId(id: number): void {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('服务器返回了非预期的响应格式')
 }
 
 function pad2(value: number): string {
@@ -202,6 +204,15 @@ export class ForumFloor {
     return out
   }
 
+  static pageFromJson(text: string): ForumFloor[] {
+    return parseObjectArray(text, true).map((item: Record<string, Object>): ForumFloor => {
+      const floor = ForumFloor.fromJson(item)
+      requirePageId(floor.floorId)
+      requirePageId(floor.holeId)
+      return floor
+    })
+  }
+
   /** `fold` is a list of folded-reason strings, joined for display (floor.dart:128). */
   getFoldReason(): string {
     return this.fold.join(' ')
@@ -226,7 +237,7 @@ export class ForumHole {
   divisionId: number = 0
   timeCreated: string = ''
   timeUpdated: string = ''
-  /** Non-empty and date-parseable ⇒ the hole was force-deleted (hole.dart:66-69). */
+  /** A non-empty deletion marker disables replies conservatively. */
   timeDeleted: string = ''
   tags: ForumTag[] = []
   view: number = 0
@@ -270,12 +281,36 @@ export class ForumHole {
     return hole
   }
 
-  static listFromJson(text: string): ForumHole[] {
+  requireIdentity(): void {
+    requirePageId(this.holeId)
+    for (const floor of [this.firstFloor, this.lastFloor]) {
+      // Older previews omit the owner. Check owners the server supplies.
+      if (floor !== null && floor.holeId !== 0 && floor.holeId !== this.holeId) {
+        throw new Error('Forum hole preview belongs to another thread')
+      }
+    }
+  }
+
+  static pageFromJson(text: string, pageSize: number, order: string, useOldestTimestamp: boolean = false): ForumHole[] {
     const out: ForumHole[] = []
-    for (const item of parseObjectArray(text)) {
-      out.push(ForumHole.fromJson(item))
+    for (const item of parseObjectArray(text, true)) {
+      const hole = ForumHole.fromJson(item)
+      hole.requireIdentity()
+      out.push(hole)
+    }
+    if (pageSize > 0 && out.length >= pageSize) {
+      // Tag pages use the oldest readable sort timestamp, while feeds use the tail row.
+      const hasCursor = useOldestTimestamp
+        ? out.some((hole: ForumHole): boolean => Number.isFinite(hole.cursorTime(order, false)))
+        : Number.isFinite(out[out.length - 1].cursorTime(order))
+      if (!hasCursor) throw new Error('服务器返回了非预期的响应格式')
     }
     return out
+  }
+
+  cursorTime(order: string, allowCreatedFallback: boolean = true): number {
+    if (order === 'time_created' || (allowCreatedFallback && !this.timeUpdated)) return Date.parse(this.timeCreated)
+    return Date.parse(this.timeUpdated)
   }
 
   /** Holes have no title — the list shows the opening post's content. */

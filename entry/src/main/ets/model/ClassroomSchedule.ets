@@ -198,7 +198,8 @@ export class ClassroomScheduleParser {
     if (html.length > 4 * 1024 * 1024 || status.length > 4 * 1024 * 1024) throw new Error('Classroom schedule response is too large')
     const match: RegExpExecArray | null = /"status"\s*:\s*(\[[\s\S]*?\])/.exec(status)
     if (match === null) throw new Error('Classroom status array is missing')
-    const rooms = parseObjectArray(match[1]), result: ScheduledClassroom[] = []
+    const rooms = parseObjectArray(match[1], true)
+    const result: ScheduledClassroom[] = []
     const columns: ClassroomColumns = ClassroomScheduleParser.columns(CampusHtml.parse(html).findId('statusTable_0'))
     const literals: Map<string, string> = ClassroomScheduleParser.literalRows(html)
     for (let index: number = 0; index < rooms.length; index++) {
